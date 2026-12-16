@@ -511,6 +511,35 @@ try {
         $failures.Add($_.Exception.Message)
     }
     Write-CaseResult -Name 'openxr-game-untouched' -Failures $failures.ToArray()
+
+    # 12. A game that hands off to a second process (Steam games do) keeps the swap until that one closes too
+    $failures = New-Object 'System.Collections.Generic.List[string]'
+    $watcher = $null
+    try {
+        $case12Dir = Join-Path $tempRoot 'case12-handoff'
+        $null = New-Item -ItemType Directory -Path $case12Dir -Force
+        $gameExe = Join-Path $case12Dir 'G.exe'
+        $dllPath = Join-Path $case12Dir 'openvr_api.dll'
+        $secondExe = Join-Path $case12Dir 'Second.exe'
+        Copy-Item -LiteralPath $srcExe -Destination $gameExe                       # exits at once, like a stub
+        Copy-Item -LiteralPath (Join-Path $sysDir 'ping.exe') -Destination $secondExe   # stays alive for a few seconds
+        Copy-Item -LiteralPath $srcVersionDll -Destination $dllPath
+        $q = '"{0}"' -f $gameExe
+
+        $watcher = Start-Process -FilePath $exeFullPath -ArgumentList @('--launch', '--oc', '--wait', $q) -PassThru -WindowStyle Hidden
+        Start-Sleep -Seconds 3                                                      # the first process is long gone by now
+        $second = Start-Process -FilePath $secondExe -ArgumentList @('-n', '8', '127.0.0.1') -PassThru -WindowStyle Hidden
+        Start-Sleep -Seconds 6
+        if ($second.HasExited) { $failures.Add('test setup: second process ended too early') }
+        if ((Get-FileSha256 $dllPath) -ne $bundledOcHash) { $failures.Add('DLL was put back while the second process was still running') }
+        if (-not $watcher.WaitForExit(90000)) { $failures.Add('launcher --wait did not finish within 90 seconds') }
+        elseif ((Get-FileSha256 $dllPath) -ne $origDllHash) { $failures.Add('DLL was not put back after everything closed') }
+    } catch {
+        $failures.Add($_.Exception.Message)
+    } finally {
+        if ($watcher -and -not $watcher.HasExited) { Stop-Process -Id $watcher.Id -Force }
+    }
+    Write-CaseResult -Name 'handoff-keeps-swap-until-all-closed' -Failures $failures.ToArray()
 } finally {
     foreach ($junction in $createdJunctions) {
         if (Test-Path -LiteralPath $junction) {

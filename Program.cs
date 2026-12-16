@@ -112,10 +112,24 @@ bool NeedsOc(string exe)
 }
 
 // Put the game's own DLL back once the game has closed, so launching it through SteamVR later runs real OpenVR.
-// The exe may only be a stub that starts the real game, so while the DLL is still locked keep retrying for a while.
+// Steam games often hand off to Steam and come back as a new process, and the exe may only be a stub, so wait until
+// nothing from the game folder has been running for a while. Then, if the DLL is still locked, keep retrying.
+bool GameRunning(string dir)
+{
+    foreach (var q in Process.GetProcesses())
+    {
+        try { if (q.MainModule?.FileName?.StartsWith(dir + @"\", StringComparison.OrdinalIgnoreCase) == true) return true; }
+        catch { } // system or protected processes cannot be read, and none of them is the game
+        finally { q.Dispose(); }
+    }
+    return false;
+}
 void RestoreWhenDone(string exe, Process p)
 {
     p.WaitForExit();
+    var dir = Path.GetDirectoryName(exe)!;
+    for (var lastSeen = DateTime.Now; DateTime.Now - lastSeen < TimeSpan.FromSeconds(30); Thread.Sleep(2000))
+        if (GameRunning(dir)) lastSeen = DateTime.Now;
     for (int i = 0; i < 60; i++)
     {
         try { RestoreOc(exe); return; }

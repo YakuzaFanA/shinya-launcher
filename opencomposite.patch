@@ -1,0 +1,29 @@
+diff --git a/DrvOpenXR/XrHMD.cpp b/DrvOpenXR/XrHMD.cpp
+index ffeab79..5abe7b2 100644
+--- a/DrvOpenXR/XrHMD.cpp
++++ b/DrvOpenXR/XrHMD.cpp
+@@ -4,6 +4,8 @@
+ 
+ #include "XrHMD.h"
+ 
++#include <chrono>
++
+ #include "../OpenOVR/Misc/Config.h"
+ #include "../OpenOVR/Misc/xrmoreutils.h"
+ #include "../OpenOVR/Reimpl/BaseSystem.h"
+diff --git a/OpenOVR/Reimpl/BaseCompositor.cpp b/OpenOVR/Reimpl/BaseCompositor.cpp
+index da173a8..5aff732 100644
+--- a/OpenOVR/Reimpl/BaseCompositor.cpp
++++ b/OpenOVR/Reimpl/BaseCompositor.cpp
+@@ -348,7 +348,10 @@ uint32_t BaseCompositor::GetFrameTimings(vr::Compositor_FrameTiming* pTiming, ui
+ 
+ float BaseCompositor::GetFrameTimeRemaining()
+ {
+-	STUBBED();
++	// OpenXR doesn't expose this. Like GetFrameTiming above, return a conservative guess (about half a 90Hz frame)
++	// so apps that use it to decide whether to do optional work don't overrun the frame.
++	// TODO derive this from the predicted display time and the current XR time.
++	return 0.0055f;
+ }
+ 
+ void BaseCompositor::GetCumulativeStats(OOVR_Compositor_CumulativeStats* pStats, uint32_t nStatsSizeInBytes)

@@ -1,0 +1,532 @@
+[CmdletBinding()]
+param(
+    [string]$Exe = '.\out\VdxrLauncher.exe'
+)
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+
+if (-not (Test-Path -LiteralPath $Exe -PathType Leaf)) {
+    Write-Output ("FAIL: setup (launcher exe not found: {0})" -f $Exe)
+    exit 1
+}
+
+$exeFullPath = (Resolve-Path -LiteralPath $Exe).ProviderPath
+$launcherDir = Split-Path -Parent $exeFullPath
+$bundledOcDll = Join-Path $launcherDir 'opencomposite\openvr_api.dll'
+
+if (-not (Test-Path -LiteralPath $bundledOcDll -PathType Leaf)) {
+    Write-Output ("FAIL: setup (bundled OpenComposite DLL not found: {0})" -f $bundledOcDll)
+    exit 1
+}
+
+$sysDir = if ([Environment]::Is64BitOperatingSystem -and -not [Environment]::Is64BitProcess) {
+    'C:\Windows\Sysnative'
+} else {
+    'C:\Windows\System32'
+}
+
+$srcExe = Join-Path $sysDir 'hostname.exe'
+$srcVersionDll = Join-Path $sysDir 'version.dll'
+$srcWininetDll = Join-Path $sysDir 'wininet.dll'
+
+foreach ($fixtureSrc in @($srcExe, $srcVersionDll, $srcWininetDll)) {
+    if (-not (Test-Path -LiteralPath $fixtureSrc -PathType Leaf)) {
+        Write-Output ("FAIL: setup (missing system fixture file: {0})" -f $fixtureSrc)
+        exit 1
+    }
+}
+
+$tempRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("vdxr-test-{0}" -f ([Guid]::NewGuid().ToString('N')))
+$ioDir = Join-Path $tempRoot '_io'
+$createdJunctions = New-Object 'System.Collections.Generic.List[string]'
+$script:FailedCount = 0
+
+function Get-FileSha256 {
+    param([Parameter(Mandatory = $true)][string]$Path)
+    return (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash
+}
+
+function Add-TrailingByte {
+    param([Parameter(Mandatory = $true)][string]$Path)
+    Set-ItemProperty -LiteralPath $Path -Name IsReadOnly -Value $false
+    $fs = [System.IO.File]::Open($Path, [System.IO.FileMode]::Append, [System.IO.FileAccess]::Write)
+    try {
+        $fs.WriteByte(0)
+    } finally {
+        $fs.Dispose()
+    }
+}
+
+function New-TrackedJunction {
+    param(
+        [Parameter(Mandatory = $true)][string]$LinkPath,
+        [Parameter(Mandatory = $true)][string]$TargetPath
+    )
+    $null = New-Item -ItemType Junction -Path $LinkPath -Target $TargetPath
+    $createdJunctions.Add($LinkPath)
+}
+
+function Invoke-Launcher {
+    param(
+        [Parameter(Mandatory = $true)][string]$ExePath,
+        [Parameter(Mandatory = $true)][string[]]$CliArgs,
+        [int]$WaitAfterSeconds = 0
+    )
+    $id = [Guid]::NewGuid().ToString('N')
+    $outFile = Join-Path $ioDir ("out_{0}.txt" -f $id)
+    $errFile = Join-Path $ioDir ("err_{0}.txt" -f $id)
+
+    $proc = Start-Process -FilePath $ExePath -ArgumentList $CliArgs -Wait -PassThru -WindowStyle Hidden -RedirectStandardOutput $outFile -RedirectStandardError $errFile
+    if ($WaitAfterSeconds -gt 0) {
+        Start-Sleep -Seconds $WaitAfterSeconds
+    }
+
+    $stdout = if (Test-Path -LiteralPath $outFile) { [System.IO.File]::ReadAllText($outFile) } else { '' }
+    $stderr = if (Test-Path -LiteralPath $errFile) { [System.IO.File]::ReadAllText($errFile) } else { '' }
+
+    return [PSCustomObject]@{
+        ExitCode = $proc.ExitCode
+        StdOut   = $stdout
+        StdErr   = $stderr
+    }
+}
+
+function Write-CaseResult {
+    param(
+        [Parameter(Mandatory = $true)][string]$Name,
+        [string[]]$Failures
+    )
+    if ($null -eq $Failures -or $Failures.Count -eq 0) {
+        Write-Output ("PASS: {0}" -f $Name)
+    } else {
+        $script:FailedCount++
+        Write-Output ("FAIL: {0} ({1})" -f $Name, ($Failures -join '; '))
+    }
+}
+
+try {
+    $null = New-Item -ItemType Directory -Path $ioDir -Force
+
+    $bundledOcHash = Get-FileSha256 $bundledOcDll
+    $origDllHash = Get-FileSha256 $srcVersionDll
+    $altDllHash = Get-FileSha256 $srcWininetDll
+
+    # 1. Bad paths (relative, drive-relative, UNC, non-.exe)
+    $failures = New-Object 'System.Collections.Generic.List[string]'
+    try {
+        $case1Dir = Join-Path $tempRoot 'case1-bad-paths'
+        $null = New-Item -ItemType Directory -Path $case1Dir -Force
+        $notExeFile = Join-Path $case1Dir 'notexe.txt'
+        [System.IO.File]::WriteAllText($notExeFile, 'x')
+
+        $badPaths = @(
+            @{ Kind = 'relative';       Path = 'relative\G.exe' },
+            @{ Kind = 'drive-relative'; Path = 'C:foo.exe' },
+            @{ Kind = 'unc';            Path = '\\server\share\x.exe' },
+            @{ Kind = 'non-exe';        Path = $notExeFile }
+        )
+
+        foreach ($bp in $badPaths) {
+            $q = '"{0}"' -f $bp.Path
+
+            $resLaunch = Invoke-Launcher -ExePath $exeFullPath -CliArgs @('--launch', $q)
+            if ($resLaunch.ExitCode -ne 1) {
+                $failures.Add("--launch $($bp.Kind) exited $($resLaunch.ExitCode), expected 1")
+            } elseif ([string]::IsNullOrWhiteSpace($resLaunch.StdErr)) {
+                $failures.Add("--launch $($bp.Kind) had empty stderr")
+            }
+
+            $resRestore = Invoke-Launcher -ExePath $exeFullPath -CliArgs @('--restore', $q)
+            if ($resRestore.ExitCode -ne 1) {
+                $failures.Add("--restore $($bp.Kind) exited $($resRestore.ExitCode), expected 1")
+            }
+
+            $resNeedsOc = Invoke-Launcher -ExePath $exeFullPath -CliArgs @('--needs-oc', $q)
+            if ($resNeedsOc.ExitCode -ne 1) {
+                $failures.Add("--needs-oc $($bp.Kind) exited $($resNeedsOc.ExitCode), expected 1")
+            }
+        }
+    } catch {
+        $failures.Add($_.Exception.Message)
+    }
+    Write-CaseResult -Name 'bad-paths' -Failures $failures.ToArray()
+
+    # 2. Scan fake library
+    $failures = New-Object 'System.Collections.Generic.List[string]'
+    try {
+        $case2Dir = Join-Path $tempRoot 'case2-scan'
+        $libDir = Join-Path $case2Dir 'Library'
+        $outsideDir = Join-Path $case2Dir 'Outside'
+
+        $gameA = Join-Path $libDir 'GameA'
+        $gameAPlugins = Join-Path $gameA 'A_Data\Plugins\x86_64'
+        $gameB = Join-Path $libDir 'GameB'
+        $gameC = Join-Path $libDir 'GameC'
+        $gameD = Join-Path $libDir 'GameD'
+        $gameE = Join-Path $libDir 'GameE'
+
+        foreach ($dir in @($gameAPlugins, $gameB, $gameC, $gameD, $gameE, $outsideDir)) {
+            $null = New-Item -ItemType Directory -Path $dir -Force
+        }
+
+        Copy-Item -LiteralPath $srcExe -Destination (Join-Path $gameA 'A.exe')
+        Copy-Item -LiteralPath $srcExe -Destination (Join-Path $gameA 'UnityCrashHandler64.exe')
+        Copy-Item -LiteralPath $srcVersionDll -Destination (Join-Path $gameAPlugins 'openvr_api.dll')
+
+        Copy-Item -LiteralPath $srcExe -Destination (Join-Path $gameB 'B.exe')
+
+        Copy-Item -LiteralPath $srcExe -Destination (Join-Path $gameC 'unins000.exe')
+        Copy-Item -LiteralPath $srcVersionDll -Destination (Join-Path $gameC 'openxr_loader.dll')
+
+        Copy-Item -LiteralPath $srcExe -Destination (Join-Path $gameD 'D.exe')
+        Copy-Item -LiteralPath $srcVersionDll -Destination (Join-Path $gameD 'openxr_loader.dll')
+
+        Copy-Item -LiteralPath $srcVersionDll -Destination (Join-Path $outsideDir 'openvr_api.dll')
+        Copy-Item -LiteralPath $srcExe -Destination (Join-Path $gameE 'E.exe')
+        New-TrackedJunction -LinkPath (Join-Path $gameE 'link') -TargetPath $outsideDir
+
+        $q = '"{0}"' -f $libDir
+        $res = Invoke-Launcher -ExePath $exeFullPath -CliArgs @('--scan', $q)
+        if ($res.ExitCode -ne 0) {
+            $failures.Add("--scan exited $($res.ExitCode), expected 0")
+        } else {
+            $actual = @($res.StdOut -split '\r?\n' | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne '' })
+            $expected = @(
+                (Join-Path $gameA 'A.exe'),
+                (Join-Path $gameD 'D.exe')
+            )
+            $actualNorm = @($actual | ForEach-Object { $_.ToLowerInvariant() } | Sort-Object)
+            $expectedNorm = @($expected | ForEach-Object { $_.ToLowerInvariant() } | Sort-Object)
+
+            if (($actualNorm -join '|') -ne ($expectedNorm -join '|')) {
+                $failures.Add("expected [$($expected -join ', ')], got [$($actual -join ', ')]")
+            }
+        }
+    } catch {
+        $failures.Add($_.Exception.Message)
+    }
+    Write-CaseResult -Name 'scan' -Failures $failures.ToArray()
+
+    # 3. needs-oc
+    $failures = New-Object 'System.Collections.Generic.List[string]'
+    try {
+        $case3Dir = Join-Path $tempRoot 'case3-needs-oc'
+        $onlyVrDir = Join-Path $case3Dir 'OnlyVR'
+        $withOxrDir = Join-Path $case3Dir 'WithOXR'
+        $null = New-Item -ItemType Directory -Path $onlyVrDir -Force
+        $null = New-Item -ItemType Directory -Path $withOxrDir -Force
+
+        $onlyVrExe = Join-Path $onlyVrDir 'G.exe'
+        Copy-Item -LiteralPath $srcExe -Destination $onlyVrExe
+        Copy-Item -LiteralPath $srcVersionDll -Destination (Join-Path $onlyVrDir 'openvr_api.dll')
+
+        $withOxrExe = Join-Path $withOxrDir 'G.exe'
+        Copy-Item -LiteralPath $srcExe -Destination $withOxrExe
+        Copy-Item -LiteralPath $srcVersionDll -Destination (Join-Path $withOxrDir 'openvr_api.dll')
+        Copy-Item -LiteralPath $srcWininetDll -Destination (Join-Path $withOxrDir 'openxr_loader.dll')
+
+        $q1 = '"{0}"' -f $onlyVrExe
+        $res1 = Invoke-Launcher -ExePath $exeFullPath -CliArgs @('--needs-oc', $q1)
+        if ($res1.ExitCode -ne 0) {
+            $failures.Add("only openvr_api.dll exited $($res1.ExitCode), expected 0")
+        } elseif ($res1.StdOut.Trim() -cne 'True') {
+            $failures.Add("only openvr_api.dll printed '$($res1.StdOut.Trim())', expected 'True'")
+        }
+
+        $q2 = '"{0}"' -f $withOxrExe
+        $res2 = Invoke-Launcher -ExePath $exeFullPath -CliArgs @('--needs-oc', $q2)
+        if ($res2.ExitCode -ne 0) {
+            $failures.Add("openvr+openxr exited $($res2.ExitCode), expected 0")
+        } elseif ($res2.StdOut.Trim() -cne 'False') {
+            $failures.Add("openvr+openxr printed '$($res2.StdOut.Trim())', expected 'False'")
+        }
+    } catch {
+        $failures.Add($_.Exception.Message)
+    }
+    Write-CaseResult -Name 'needs-oc' -Failures $failures.ToArray()
+
+    # 4. Swap, swap again, restore
+    $failures = New-Object 'System.Collections.Generic.List[string]'
+    try {
+        $case4Dir = Join-Path $tempRoot 'case4-swap-restore'
+        $null = New-Item -ItemType Directory -Path $case4Dir -Force
+        $gameExe = Join-Path $case4Dir 'G.exe'
+        $dllPath = Join-Path $case4Dir 'openvr_api.dll'
+        $bakPath = Join-Path $case4Dir 'openvr_api.dll.vdxr-bak'
+
+        Copy-Item -LiteralPath $srcExe -Destination $gameExe
+        Copy-Item -LiteralPath $srcVersionDll -Destination $dllPath
+        $q = '"{0}"' -f $gameExe
+
+        $res1 = Invoke-Launcher -ExePath $exeFullPath -CliArgs @('--launch', '--oc', $q) -WaitAfterSeconds 1
+        if ($res1.ExitCode -ne 0) {
+            $failures.Add("first swap exited $($res1.ExitCode)")
+        } else {
+            if (-not (Test-Path -LiteralPath $bakPath -PathType Leaf)) {
+                $failures.Add('backup missing after first swap')
+            } elseif ((Get-FileSha256 $bakPath) -ne $origDllHash) {
+                $failures.Add('backup does not match original after first swap')
+            }
+            if ((Get-FileSha256 $dllPath) -ne $bundledOcHash) {
+                $failures.Add('active DLL does not match bundled OpenComposite after first swap')
+            }
+        }
+
+        if ($failures.Count -eq 0) {
+            $bakWriteBefore = (Get-Item -LiteralPath $bakPath).LastWriteTimeUtc
+            $res2 = Invoke-Launcher -ExePath $exeFullPath -CliArgs @('--launch', '--oc', $q) -WaitAfterSeconds 1
+            if ($res2.ExitCode -ne 0) {
+                $failures.Add("second swap exited $($res2.ExitCode)")
+            } else {
+                if (-not (Test-Path -LiteralPath $bakPath -PathType Leaf)) {
+                    $failures.Add('backup missing after second swap')
+                } elseif ((Get-FileSha256 $bakPath) -ne $origDllHash) {
+                    $failures.Add('backup changed after second swap')
+                } elseif ((Get-Item -LiteralPath $bakPath).LastWriteTimeUtc -ne $bakWriteBefore) {
+                    $failures.Add('backup timestamp changed after second swap')
+                }
+                if ((Get-FileSha256 $dllPath) -ne $bundledOcHash) {
+                    $failures.Add('active DLL changed after second swap')
+                }
+            }
+        }
+
+        if ($failures.Count -eq 0) {
+            $res3 = Invoke-Launcher -ExePath $exeFullPath -CliArgs @('--restore', $q)
+            if ($res3.ExitCode -ne 0) {
+                $failures.Add("restore exited $($res3.ExitCode)")
+            } else {
+                if ((Get-FileSha256 $dllPath) -ne $origDllHash) {
+                    $failures.Add('restored DLL does not match original')
+                }
+                if (Test-Path -LiteralPath $bakPath) {
+                    $failures.Add('backup was not removed after restore')
+                }
+            }
+        }
+    } catch {
+        $failures.Add($_.Exception.Message)
+    }
+    Write-CaseResult -Name 'swap-and-restore' -Failures $failures.ToArray()
+
+    # 5. Tampered bundled DLL
+    $failures = New-Object 'System.Collections.Generic.List[string]'
+    try {
+        $case5Dir = Join-Path $tempRoot 'case5-tampered'
+        $launcherCopyDir = Join-Path $case5Dir 'launcher'
+        $gameDir = Join-Path $case5Dir 'game'
+        $null = New-Item -ItemType Directory -Path $case5Dir -Force
+        $null = New-Item -ItemType Directory -Path $gameDir -Force
+
+        Copy-Item -LiteralPath $launcherDir -Destination $launcherCopyDir -Recurse -Force
+        $copiedExe = Join-Path $launcherCopyDir (Split-Path -Leaf $exeFullPath)
+        $copiedOcDll = Join-Path $launcherCopyDir 'opencomposite\openvr_api.dll'
+        Add-TrailingByte -Path $copiedOcDll
+
+        $gameExe = Join-Path $gameDir 'G.exe'
+        $dllPath = Join-Path $gameDir 'openvr_api.dll'
+        $bakPath = Join-Path $gameDir 'openvr_api.dll.vdxr-bak'
+        Copy-Item -LiteralPath $srcExe -Destination $gameExe
+        Copy-Item -LiteralPath $srcVersionDll -Destination $dllPath
+
+        $q = '"{0}"' -f $gameExe
+        $res = Invoke-Launcher -ExePath $copiedExe -CliArgs @('--launch', '--oc', $q) -WaitAfterSeconds 1
+        if ($res.ExitCode -ne 1) {
+            $failures.Add("tampered launch exited $($res.ExitCode), expected 1")
+        }
+        if ((Get-FileSha256 $dllPath) -ne $origDllHash) {
+            $failures.Add('game DLL was modified')
+        }
+        if (Test-Path -LiteralPath $bakPath) {
+            $failures.Add('backup was created despite tampered DLL')
+        }
+    } catch {
+        $failures.Add($_.Exception.Message)
+    }
+    Write-CaseResult -Name 'tampered-bundled-dll' -Failures $failures.ToArray()
+
+    # 6. Junction inside game folder must not be followed
+    $failures = New-Object 'System.Collections.Generic.List[string]'
+    try {
+        $case6Dir = Join-Path $tempRoot 'case6-junction'
+        $gameDir = Join-Path $case6Dir 'game'
+        $outsideDir = Join-Path $case6Dir 'outside'
+        $null = New-Item -ItemType Directory -Path $gameDir -Force
+        $null = New-Item -ItemType Directory -Path $outsideDir -Force
+
+        $outsideDll = Join-Path $outsideDir 'openvr_api.dll'
+        $outsideBak = Join-Path $outsideDir 'openvr_api.dll.vdxr-bak'
+        Copy-Item -LiteralPath $srcVersionDll -Destination $outsideDll
+
+        $gameExe = Join-Path $gameDir 'G.exe'
+        Copy-Item -LiteralPath $srcExe -Destination $gameExe
+        New-TrackedJunction -LinkPath (Join-Path $gameDir 'ext') -TargetPath $outsideDir
+
+        $q = '"{0}"' -f $gameExe
+        $res = Invoke-Launcher -ExePath $exeFullPath -CliArgs @('--launch', '--oc', $q) -WaitAfterSeconds 1
+        # The only openvr_api.dll is behind the junction, so the launcher must find nothing to swap and refuse.
+        if ($res.ExitCode -ne 1) {
+            $failures.Add("launch exited $($res.ExitCode), expected 1 (no DLL inside the game folder itself)")
+        }
+        if ((Get-FileSha256 $outsideDll) -ne $origDllHash) {
+            $failures.Add('outside DLL through junction was modified')
+        }
+        if (Test-Path -LiteralPath $outsideBak) {
+            $failures.Add('outside backup was created through junction')
+        }
+    } catch {
+        $failures.Add($_.Exception.Message)
+    }
+    Write-CaseResult -Name 'junction-not-followed' -Failures $failures.ToArray()
+
+    # 7. Older OpenComposite build must not overwrite existing backup
+    $failures = New-Object 'System.Collections.Generic.List[string]'
+    try {
+        $case7Dir = Join-Path $tempRoot 'case7-older-oc'
+        $null = New-Item -ItemType Directory -Path $case7Dir -Force
+
+        $gameExe = Join-Path $case7Dir 'G.exe'
+        $dllPath = Join-Path $case7Dir 'openvr_api.dll'
+        $bakPath = Join-Path $case7Dir 'openvr_api.dll.vdxr-bak'
+
+        Copy-Item -LiteralPath $srcExe -Destination $gameExe
+        Copy-Item -LiteralPath $bundledOcDll -Destination $dllPath
+        Add-TrailingByte -Path $dllPath
+        Copy-Item -LiteralPath $srcVersionDll -Destination $bakPath
+
+        $q = '"{0}"' -f $gameExe
+        $res = Invoke-Launcher -ExePath $exeFullPath -CliArgs @('--launch', '--oc', $q) -WaitAfterSeconds 1
+        if ($res.ExitCode -ne 0) {
+            $failures.Add("launch exited $($res.ExitCode), expected 0")
+        }
+        if (-not (Test-Path -LiteralPath $bakPath -PathType Leaf)) {
+            $failures.Add('backup missing after launch')
+        } elseif ((Get-FileSha256 $bakPath) -ne $origDllHash) {
+            $failures.Add('backup was overwritten and no longer matches real original')
+        }
+    } catch {
+        $failures.Add($_.Exception.Message)
+    }
+    Write-CaseResult -Name 'older-oc-preserves-backup' -Failures $failures.ToArray()
+
+    # 8. Stale backup after game update
+    $failures = New-Object 'System.Collections.Generic.List[string]'
+    try {
+        $case8Dir = Join-Path $tempRoot 'case8-stale-backup'
+        $null = New-Item -ItemType Directory -Path $case8Dir -Force
+
+        $gameExe = Join-Path $case8Dir 'G.exe'
+        $dllPath = Join-Path $case8Dir 'openvr_api.dll'
+        $bakPath = Join-Path $case8Dir 'openvr_api.dll.vdxr-bak'
+
+        Copy-Item -LiteralPath $srcExe -Destination $gameExe
+        Copy-Item -LiteralPath $srcVersionDll -Destination $dllPath
+        $q = '"{0}"' -f $gameExe
+
+        $resSwap = Invoke-Launcher -ExePath $exeFullPath -CliArgs @('--launch', '--oc', $q) -WaitAfterSeconds 1
+        if ($resSwap.ExitCode -ne 0) {
+            $failures.Add("initial swap exited $($resSwap.ExitCode)")
+        } elseif (-not (Test-Path -LiteralPath $bakPath -PathType Leaf)) {
+            $failures.Add('backup not created during initial swap')
+        } else {
+            Copy-Item -LiteralPath $srcWininetDll -Destination $dllPath -Force
+            $resRestore = Invoke-Launcher -ExePath $exeFullPath -CliArgs @('--restore', $q)
+            if ($resRestore.ExitCode -ne 0) {
+                $failures.Add("restore exited $($resRestore.ExitCode), expected 0")
+            }
+            if ((Get-FileSha256 $dllPath) -ne $altDllHash) {
+                $failures.Add('updated game DLL was overwritten by stale backup')
+            }
+            if (Test-Path -LiteralPath $bakPath) {
+                $failures.Add('stale backup was not deleted')
+            }
+        }
+    } catch {
+        $failures.Add($_.Exception.Message)
+    }
+    Write-CaseResult -Name 'stale-backup-after-update' -Failures $failures.ToArray()
+
+    # 9. Restore for a deleted game folder
+    $failures = New-Object 'System.Collections.Generic.List[string]'
+    try {
+        $case9Dir = Join-Path $tempRoot 'case9-deleted'
+        $null = New-Item -ItemType Directory -Path $case9Dir -Force
+        $deletedExe = Join-Path $case9Dir 'G.exe'
+        Copy-Item -LiteralPath $srcExe -Destination $deletedExe
+        Remove-Item -LiteralPath $case9Dir -Recurse -Force
+
+        $q = '"{0}"' -f $deletedExe
+        $res = Invoke-Launcher -ExePath $exeFullPath -CliArgs @('--restore', $q)
+        if ($res.ExitCode -ne 0) {
+            $failures.Add("restore on deleted folder exited $($res.ExitCode), expected 0")
+        }
+        if (Test-Path -LiteralPath $case9Dir) {
+            $failures.Add('deleted game folder was recreated')
+        }
+    } catch {
+        $failures.Add($_.Exception.Message)
+    }
+    Write-CaseResult -Name 'restore-deleted-folder' -Failures $failures.ToArray()
+
+    # 10. After the game closes, the game's own DLL is back and nothing is left behind (so SteamVR runs real OpenVR)
+    $failures = New-Object 'System.Collections.Generic.List[string]'
+    try {
+        $case10Dir = Join-Path $tempRoot 'case10-restore-on-exit'
+        $null = New-Item -ItemType Directory -Path $case10Dir -Force
+        $gameExe = Join-Path $case10Dir 'G.exe'
+        $dllPath = Join-Path $case10Dir 'openvr_api.dll'
+        Copy-Item -LiteralPath $srcExe -Destination $gameExe
+        Copy-Item -LiteralPath $srcVersionDll -Destination $dllPath
+        $q = '"{0}"' -f $gameExe
+
+        $res = Invoke-Launcher -ExePath $exeFullPath -CliArgs @('--launch', '--oc', '--wait', $q)
+        if ($res.ExitCode -ne 0) { $failures.Add("launch --wait exited $($res.ExitCode), expected 0") }
+        if ((Get-FileSha256 $dllPath) -ne $origDllHash) { $failures.Add('game DLL was not put back after the game closed') }
+        $left = @(Get-ChildItem -LiteralPath $case10Dir -Force | Where-Object { $_.Name -like '*.vdxr-*' })
+        if ($left.Count -gt 0) { $failures.Add("files left behind: $($left.Name -join ', ')") }
+    } catch {
+        $failures.Add($_.Exception.Message)
+    }
+    Write-CaseResult -Name 'restored-after-game-exits' -Failures $failures.ToArray()
+
+    # 11. A game that already has its own OpenXR or Oculus path is never touched
+    $failures = New-Object 'System.Collections.Generic.List[string]'
+    try {
+        $case11Dir = Join-Path $tempRoot 'case11-untouched'
+        $null = New-Item -ItemType Directory -Path $case11Dir -Force
+        $gameExe = Join-Path $case11Dir 'G.exe'
+        $dllPath = Join-Path $case11Dir 'openvr_api.dll'
+        Copy-Item -LiteralPath $srcExe -Destination $gameExe
+        Copy-Item -LiteralPath $srcVersionDll -Destination $dllPath
+        Copy-Item -LiteralPath $srcWininetDll -Destination (Join-Path $case11Dir 'openxr_loader.dll')
+        $before = Get-ChildItem -LiteralPath $case11Dir -Force | ForEach-Object { '{0}:{1}' -f $_.Name, (Get-FileSha256 $_.FullName) }
+        $q = '"{0}"' -f $gameExe
+
+        $res = Invoke-Launcher -ExePath $exeFullPath -CliArgs @('--launch', '--wait', $q) -WaitAfterSeconds 1
+        if ($res.ExitCode -ne 0) { $failures.Add("launch exited $($res.ExitCode), expected 0") }
+        $after = Get-ChildItem -LiteralPath $case11Dir -Force | ForEach-Object { '{0}:{1}' -f $_.Name, (Get-FileSha256 $_.FullName) }
+        if (($before -join '|') -ne ($after -join '|')) { $failures.Add('files in the game folder changed') }
+    } catch {
+        $failures.Add($_.Exception.Message)
+    }
+    Write-CaseResult -Name 'openxr-game-untouched' -Failures $failures.ToArray()
+} finally {
+    foreach ($junction in $createdJunctions) {
+        if (Test-Path -LiteralPath $junction) {
+            try {
+                [System.IO.Directory]::Delete($junction, $false)
+            } catch {
+                # Ignore cleanup error on individual junction
+            }
+        }
+    }
+    if (Test-Path -LiteralPath $tempRoot) {
+        Remove-Item -LiteralPath $tempRoot -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
+if ($script:FailedCount -gt 0) {
+    exit 1
+}
+exit 0

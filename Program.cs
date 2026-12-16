@@ -8,7 +8,7 @@ var store = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.App
 var ocDll = Path.Combine(AppContext.BaseDirectory, "opencomposite", "openvr_api.dll");
 const string Bak = ".vdxr-bak";
 // Pinned: only this exact OpenComposite build is ever copied into a game, so a swapped file next to the app is refused.
-const string OcSha256 = "51fbb2a198b67756618c2a948a9b85c328459527401f6e9b116215bc2724ad33";
+const string OcSha256 = "c99d11cb13aeff68d03d356a9bf30f6c26879eb420511e5f4f37a061cf211418";
 
 // Only absolute, local .exe paths are accepted, whether they come from the list file or the command line.
 string CheckExe(string exe)

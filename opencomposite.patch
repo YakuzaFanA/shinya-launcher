@@ -12,10 +12,35 @@ index ffeab79..5abe7b2 100644
  #include "../OpenOVR/Misc/xrmoreutils.h"
  #include "../OpenOVR/Reimpl/BaseSystem.h"
 diff --git a/OpenOVR/Reimpl/BaseCompositor.cpp b/OpenOVR/Reimpl/BaseCompositor.cpp
-index da173a8..5aff732 100644
+index da173a8..59fc330 100644
 --- a/OpenOVR/Reimpl/BaseCompositor.cpp
 +++ b/OpenOVR/Reimpl/BaseCompositor.cpp
-@@ -348,7 +348,10 @@ uint32_t BaseCompositor::GetFrameTimings(vr::Compositor_FrameTiming* pTiming, ui
+@@ -47,6 +47,8 @@ BaseCompositor::~BaseCompositor()
+ {
+ }
+ 
++extern bool oc_auto_recenter();
++
+ void BaseCompositor::SetTrackingSpace(ETrackingUniverseOrigin eOrigin)
+ {
+ 	XrReferenceSpaceType origin = XR_REFERENCE_SPACE_TYPE_STAGE;
+@@ -76,7 +78,14 @@ ovr_enum_t BaseCompositor::WaitGetPoses(TrackedDevicePose_t* renderPoseArray, ui
+ 
+ 	BackendManager::Instance().WaitForTrackingData();
+ 
+-	return GetLastPoses(renderPoseArray, renderPoseArrayCount, gamePoseArray, gamePoseArrayCount);
++	auto ret = GetLastPoses(renderPoseArray, renderPoseArrayCount, gamePoseArray, gamePoseArrayCount);
++	// After tracking has settled (about 3 seconds of frames), centre the standing origin on the player once
++	static int frames = 0;
++	static bool recentered = false;
++	if (!recentered && ++frames >= 300 && GetTrackingSpace() == TrackingUniverseStanding)
++		recentered = oc_auto_recenter();
++
++	return ret;
+ }
+ 
+ void BaseCompositor::GetSinglePoseRendering(ETrackingUniverseOrigin origin, TrackedDeviceIndex_t unDeviceIndex, TrackedDevicePose_t* pOutputPose)
+@@ -348,7 +357,10 @@ uint32_t BaseCompositor::GetFrameTimings(vr::Compositor_FrameTiming* pTiming, ui
  
  float BaseCompositor::GetFrameTimeRemaining()
  {
@@ -27,3 +52,58 @@ index da173a8..5aff732 100644
  }
  
  void BaseCompositor::GetCumulativeStats(OOVR_Compositor_CumulativeStats* pStats, uint32_t nStatsSizeInBytes)
+diff --git a/OpenOVR/Reimpl/BaseSystem.cpp b/OpenOVR/Reimpl/BaseSystem.cpp
+index 60b5264..c2515da 100644
+--- a/OpenOVR/Reimpl/BaseSystem.cpp
++++ b/OpenOVR/Reimpl/BaseSystem.cpp
+@@ -1,3 +1,6 @@
++#include <cstdarg>
++#include <cstdio>
++#include <cstdlib>
+ #include "logging.h"
+ #include "stdafx.h"
+ #define BASE_IMPL
+@@ -219,11 +222,43 @@ bool BaseSystem::SetDisplayVisibility(bool bIsVisibleOnDesktop)
+ 	return false; // Always render in direct mode
+ }
+ 
++// Move the standing origin to the head, once. The head ends up in the middle, facing the way it
++// faces now, at the height it has. Returns false until the head pose is valid.
++// shortcut: the old space handle is leaked (one call per run), and a later system recentre is not accounted for.
++bool oc_auto_recenter()
++{
++	XrSpaceLocation location{ XR_TYPE_SPACE_LOCATION, nullptr, 0, {} };
++	if (XR_FAILED(xrLocateSpace(xr_gbl->viewSpace, xr_gbl->floorSpace, xr_gbl->GetBestTime(), &location)))
++		return false;
++	const XrSpaceLocationFlags need = XR_SPACE_LOCATION_POSITION_VALID_BIT | XR_SPACE_LOCATION_ORIENTATION_VALID_BIT;
++	if ((location.locationFlags & need) != need)
++		return false;
++
++	const XrQuaternionf& q = location.pose.orientation;
++	float theta = atan2(q.y, q.w);
++	float headY = location.pose.position.y;
++
++	XrReferenceSpaceCreateInfo info{ XR_TYPE_REFERENCE_SPACE_CREATE_INFO };
++	info.referenceSpaceType = XR_REFERENCE_SPACE_TYPE_STAGE;
++	info.poseInReferenceSpace.orientation = { 0.f, sinf(theta), 0.f, cosf(theta) };
++	// Height stays as it is: a measured seated eye height (about 1.1 m) is right, shifting it made the menu sit too high
++	info.poseInReferenceSpace.position = { location.pose.position.x, 0.f, location.pose.position.z };
++
++	XrSpace fresh = XR_NULL_HANDLE;
++	if (XR_FAILED(xrCreateReferenceSpace(xr_session.get(), &info, &fresh)))
++		return false;
++	xr_gbl->floorSpace = fresh;
++	xr_gbl->ClearCachedViews();
++	OOVR_LOGF("Auto recenter: head was x=%.2f y=%.2f z=%.2f, origin moved to x=%.2f y=%.2f z=%.2f", location.pose.position.x, headY, location.pose.position.z, info.poseInReferenceSpace.position.x, info.poseInReferenceSpace.position.y, info.poseInReferenceSpace.position.z);
++	return true;
++}
++
+ void BaseSystem::GetDeviceToAbsoluteTrackingPose(ETrackingUniverseOrigin toOrigin, float predictedSecondsToPhotonsFromNow,
+     TrackedDevicePose_t* poseArray, uint32_t poseArrayCount)
+ {
+ 
+ 	BackendManager::Instance().GetDeviceToAbsoluteTrackingPose(toOrigin, predictedSecondsToPhotonsFromNow, poseArray, poseArrayCount);
++
+ }
+ 
+ HmdMatrix34_t BaseSystem::GetSeatedZeroPoseToStandingAbsoluteTrackingPose()

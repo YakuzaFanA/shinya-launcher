@@ -4,3 +4,4 @@ out/
 # downloaded OpenComposite binary (GPLv3), fetched separately
 opencomposite/
 out-new/
+out-old/

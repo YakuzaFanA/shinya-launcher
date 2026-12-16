@@ -95,17 +95,20 @@ index da173a8..61f9ac8 100644
  
  void BaseCompositor::GetCumulativeStats(OOVR_Compositor_CumulativeStats* pStats, uint32_t nStatsSizeInBytes)
 diff --git a/OpenOVR/Reimpl/BaseSystem.cpp b/OpenOVR/Reimpl/BaseSystem.cpp
-index 60b5264..770aa3b 100644
+index 60b5264..9d8e468 100644
 --- a/OpenOVR/Reimpl/BaseSystem.cpp
 +++ b/OpenOVR/Reimpl/BaseSystem.cpp
-@@ -1,5 +1,6 @@
+@@ -1,5 +1,9 @@
  #include "logging.h"
  #include "stdafx.h"
 +#include <atomic>
++#include <cmath>
++#include <cstdio>
++#include <cstdlib>
  #define BASE_IMPL
  #include "BaseCompositor.h"
  #include "BaseInput.h"
-@@ -219,11 +220,53 @@ bool BaseSystem::SetDisplayVisibility(bool bIsVisibleOnDesktop)
+@@ -219,11 +223,79 @@ bool BaseSystem::SetDisplayVisibility(bool bIsVisibleOnDesktop)
  	return false; // Always render in direct mode
  }
  
@@ -117,6 +120,28 @@ index 60b5264..770aa3b 100644
 +// faces now, at the height it has. Returns false until the head pose is valid.
 +// shortcut: the old space handle is leaked on every call (a few per run). Keep it that way: other threads may still hold it,
 +// so destroying it here would be a use-after-free.
++// How far to bring the game's world toward the player on a recenter, in metres, read each time from
++// %APPDATA%\\VdxrLauncher\\recenter-forward.txt so it can be tuned without a rebuild. Missing or bad means 0.
++static float oc_recenter_forward()
++{
++	const char* appdata = getenv("APPDATA");
++	if (!appdata)
++		return 0.f;
++	char path[600];
++	snprintf(path, sizeof(path), "%s\\VdxrLauncher\\recenter-forward.txt", appdata);
++	FILE* f = fopen(path, "r");
++	if (!f)
++		return 0.f;
++	char buf[32] = {};
++	size_t n = fread(buf, 1, sizeof(buf) - 1, f);
++	fclose(f);
++	(void)n;
++	float v = strtof(buf, nullptr);
++	if (!(v > 0.f)) // also rejects NaN
++		return 0.f;
++	return v > 1.5f ? 1.5f : v;
++}
++
 +bool oc_auto_recenter()
 +{
 +	// The untouched stage space. The new origin is built from the head's pose in the stage, so every recenter starts
@@ -139,7 +164,11 @@ index 60b5264..770aa3b 100644
 +	info.referenceSpaceType = XR_REFERENCE_SPACE_TYPE_STAGE;
 +	info.poseInReferenceSpace.orientation = { 0.f, sinf(theta), 0.f, cosf(theta) };
 +	// Height stays as it is: a measured seated eye height (about 1.1 m) is right, shifting it made the menu sit too high
-+	info.poseInReferenceSpace.position = { location.pose.position.x, 0.f, location.pose.position.z };
++	// Move the origin forward along the way the head faces, so the game's world ends up that much closer.
++	// theta is half the yaw angle, so the full yaw is 2 * theta.
++	float forward = oc_recenter_forward();
++	float yaw = 2.f * theta;
++	info.poseInReferenceSpace.position = { location.pose.position.x - sinf(yaw) * forward, 0.f, location.pose.position.z - cosf(yaw) * forward };
 +
 +	XrSpace fresh = XR_NULL_HANDLE;
 +	if (XR_FAILED(xrCreateReferenceSpace(xr_session.get(), &info, &fresh)))

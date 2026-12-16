@@ -1,0 +1,5 @@
+bin/
+obj/
+out/
+# downloaded OpenComposite binary (GPLv3), fetched separately
+opencomposite/

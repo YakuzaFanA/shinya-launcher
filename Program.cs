@@ -84,8 +84,12 @@ void ApplyOc(string exe)
         // Back up only a real original (or a game update). An older OpenComposite build must never overwrite the backup.
         if (!IsOc(cur)) File.Copy(dll, dll + Bak, true);
         var tmp = dll + ".vdxr-tmp"; // write beside it, then replace in one step, so a crash never leaves a half-written DLL
-        File.WriteAllBytes(tmp, ocBytes); // the bytes that were hashed, not a second read of the file
-        File.Move(tmp, dll, true);
+        try
+        {
+            File.WriteAllBytes(tmp, ocBytes); // the bytes that were hashed, not a second read of the file
+            File.Move(tmp, dll, true);
+        }
+        finally { File.Delete(tmp); } // gone after a good swap; removed if the swap failed
     }
     if (n == 0) throw new InvalidOperationException("No 64-bit openvr_api.dll found in the game folder. 32-bit OpenVR games are not supported yet.");
 }
@@ -133,7 +137,7 @@ void RestoreWhenDone(string exe, Process p)
     for (int i = 0; i < 60; i++)
     {
         try { RestoreOc(exe); return; }
-        catch (IOException) { Thread.Sleep(5000); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { Thread.Sleep(5000); } // Windows says "access denied" for a DLL still in use
     }
 }
 
@@ -146,6 +150,7 @@ void Launch(string exe, string args = "", bool forceOc = false, bool wait = fals
     var runtime = Is64(exe) ? Runtime : Runtime32;
     if (!File.Exists(runtime)) throw new FileNotFoundException("VDXR was not found. Install Virtual Desktop Streamer and try again.", runtime);
     bool swapped = forceOc || NeedsOc(exe);
+    if (swapped && GameRunning(Path.GetDirectoryName(exe)!)) throw new InvalidOperationException("The game is already running. Close it, then launch it again.");
     if (swapped) ApplyOc(exe); else RestoreOc(exe);
     var psi = new ProcessStartInfo(exe, args) { UseShellExecute = false, WorkingDirectory = Path.GetDirectoryName(exe)! };
     psi.Environment["XR_RUNTIME_JSON"] = runtime;

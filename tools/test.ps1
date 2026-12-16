@@ -540,6 +540,35 @@ try {
         if ($watcher -and -not $watcher.HasExited) { Stop-Process -Id $watcher.Id -Force }
     }
     Write-CaseResult -Name 'handoff-keeps-swap-until-all-closed' -Failures $failures.ToArray()
+
+    # 13. Launching a game that is already running is refused with a clear message and changes nothing
+    $failures = New-Object 'System.Collections.Generic.List[string]'
+    $running = $null
+    try {
+        $case13Dir = Join-Path $tempRoot 'case13-already-running'
+        $null = New-Item -ItemType Directory -Path $case13Dir -Force
+        $gameExe = Join-Path $case13Dir 'G.exe'
+        $dllPath = Join-Path $case13Dir 'openvr_api.dll'
+        $runningExe = Join-Path $case13Dir 'Running.exe'
+        Copy-Item -LiteralPath $srcExe -Destination $gameExe
+        Copy-Item -LiteralPath (Join-Path $sysDir 'ping.exe') -Destination $runningExe
+        Copy-Item -LiteralPath $srcVersionDll -Destination $dllPath
+        $running = Start-Process -FilePath $runningExe -ArgumentList @('-n', '30', '127.0.0.1') -PassThru -WindowStyle Hidden
+        Start-Sleep -Seconds 1
+
+        $q = '"{0}"' -f $gameExe
+        $res = Invoke-Launcher -ExePath $exeFullPath -CliArgs @('--launch', '--oc', $q)
+        if ($res.ExitCode -ne 1) { $failures.Add("exited $($res.ExitCode), expected 1") }
+        if ($res.StdErr -notmatch 'already running') { $failures.Add("message did not say the game is already running: '$($res.StdErr.Trim())'") }
+        if ((Get-FileSha256 $dllPath) -ne $origDllHash) { $failures.Add('game DLL was changed') }
+        $left = @(Get-ChildItem -LiteralPath $case13Dir -Force | Where-Object { $_.Name -like '*.vdxr-*' })
+        if ($left.Count -gt 0) { $failures.Add("files left behind: $($left.Name -join ', ')") }
+    } catch {
+        $failures.Add($_.Exception.Message)
+    } finally {
+        if ($running -and -not $running.HasExited) { Stop-Process -Id $running.Id -Force }
+    }
+    Write-CaseResult -Name 'refuses-already-running-game' -Failures $failures.ToArray()
 } finally {
     foreach ($junction in $createdJunctions) {
         if (Test-Path -LiteralPath $junction) {

@@ -8,14 +8,20 @@ var store = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.App
 var ocDll = Path.Combine(AppContext.BaseDirectory, "opencomposite", "openvr_api.dll");
 const string Bak = ".vdxr-bak";
 // Pinned: only this exact OpenComposite build is ever copied into a game, so a swapped file next to the app is refused.
-const string OcSha256 = "66106612163832acfb6ba993d47ab1ec5c22a181d01457216e5ddb0f257a213f";
+const string OcSha256 = "18da7d2a7253e0217452d9452dd33d292f1f1a9ab5ef9ffecbf9109eb3015c1a";
 
 // Only absolute, local .exe paths are accepted, whether they come from the list file or the command line.
 string CheckExe(string exe)
 {
-    if (!Path.IsPathFullyQualified(exe) || exe.StartsWith(@"\\") || !exe.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
+    if (!Path.IsPathFullyQualified(exe) || !exe.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
         throw new ArgumentException("Not a local game exe: " + exe);
-    return Path.GetFullPath(exe);
+    var full = Path.GetFullPath(exe); // turns //server/share into \\server\share, so check the result
+    bool drive = full.Length > 2 && full[1] == ':';
+    if (!drive || new DriveInfo(full[..1]).DriveType == DriveType.Network)
+        throw new ArgumentException("Not a local game exe: " + exe);
+    if (Path.GetDirectoryName(full) == Path.GetPathRoot(full)) // a game folder is never a whole drive: the swap would walk every game on it
+        throw new ArgumentException("Put the game in its own folder, not the top of a drive: " + exe);
+    return full;
 }
 bool ValidExe(string exe) { try { CheckExe(exe); return true; } catch { return false; } }
 
@@ -66,9 +72,18 @@ bool Is64(string dll)
     catch { return false; }
 }
 
+// One swap or restore at a time across every launcher process: two launches of one game must not race on the backup.
+void Locked(Action work)
+{
+    using var m = new Mutex(false, @"Local\VdxrLauncher-swap");
+    try { m.WaitOne(); } catch (AbandonedMutexException) { } // the other process died mid-swap; its files are checked below
+    try { work(); } finally { m.ReleaseMutex(); }
+}
+
 // Swap each 64-bit openvr_api.dll for OpenComposite's, keeping the original beside it. Safe to repeat.
 // shortcut: 64-bit only (only the x64 DLL is bundled), add the x86 one from the README link for 32-bit games.
-void ApplyOc(string exe)
+void ApplyOc(string exe) => Locked(() => ApplyOcLocked(exe));
+void ApplyOcLocked(string exe)
 {
     exe = CheckExe(exe);
     if (!File.Exists(ocDll)) throw new FileNotFoundException("OpenComposite DLL is missing next to the app.", ocDll);
@@ -81,8 +96,15 @@ void ApplyOc(string exe)
         n++;
         var cur = File.ReadAllBytes(dll);
         if (cur.AsSpan().SequenceEqual(ocBytes)) continue; // already swapped
+        // A game that ships its own OpenComposite, with no backup of ours, is the user's choice: leave it alone.
+        if (IsOc(cur) && !File.Exists(dll + Bak)) continue;
         // Back up only a real original (or a game update). An older OpenComposite build must never overwrite the backup.
-        if (!IsOc(cur)) File.Copy(dll, dll + Bak, true);
+        // Write the bytes read above, not a second read of the file, and replace in one step.
+        if (!IsOc(cur))
+        {
+            File.WriteAllBytes(dll + Bak + "-tmp", cur);
+            File.Move(dll + Bak + "-tmp", dll + Bak, true);
+        }
         var tmp = dll + ".vdxr-tmp"; // write beside it, then replace in one step, so a crash never leaves a half-written DLL
         try
         {
@@ -94,7 +116,8 @@ void ApplyOc(string exe)
     if (n == 0) throw new InvalidOperationException("No 64-bit openvr_api.dll found in the game folder. 32-bit OpenVR games are not supported yet.");
 }
 
-void RestoreOc(string exe)
+void RestoreOc(string exe) => Locked(() => RestoreOcLocked(exe));
+void RestoreOcLocked(string exe)
 {
     exe = CheckExe(exe);
     if (!Directory.Exists(Path.GetDirectoryName(exe))) return; // the game was uninstalled, nothing to undo
@@ -122,7 +145,7 @@ bool GameRunning(string dir)
 {
     foreach (var q in Process.GetProcesses())
     {
-        try { if (q.MainModule?.FileName?.StartsWith(dir + @"\", StringComparison.OrdinalIgnoreCase) == true) return true; }
+        try { if (q.MainModule?.FileName?.StartsWith(dir.TrimEnd('\\') + @"\", StringComparison.OrdinalIgnoreCase) == true) return true; }
         catch { } // system or protected processes cannot be read, and none of them is the game
         finally { q.Dispose(); }
     }

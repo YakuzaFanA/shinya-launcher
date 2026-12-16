@@ -1,17 +1,25 @@
 diff --git a/DrvOpenXR/XrBackend.cpp b/DrvOpenXR/XrBackend.cpp
-index 3e246d9..327ac97 100644
+index 3e246d9..2b47cee 100644
 --- a/DrvOpenXR/XrBackend.cpp
 +++ b/DrvOpenXR/XrBackend.cpp
-@@ -743,6 +743,8 @@ bool XrBackend::IsInputAvailable()
+@@ -2,6 +2,7 @@
+ // Created by ZNix on 25/10/2020.
+ //
+ 
++#include <atomic>
+ #include "XrBackend.h"
+ #include "XrGenericTracker.h"
+ #include "generated/interfaces/vrtypes.h"
+@@ -743,6 +744,8 @@ bool XrBackend::IsInputAvailable()
  	return sessionState == XR_SESSION_STATE_FOCUSED;
  }
  
-+extern bool oc_recenter_pending;
++extern std::atomic<bool> oc_recenter_pending;
 +
  void XrBackend::PumpEvents()
  {
  	// Poll for OpenXR events
-@@ -756,6 +758,9 @@ void XrBackend::PumpEvents()
+@@ -756,6 +759,9 @@ void XrBackend::PumpEvents()
  			break;
  		}
  
@@ -35,20 +43,26 @@ index ffeab79..5abe7b2 100644
  #include "../OpenOVR/Misc/xrmoreutils.h"
  #include "../OpenOVR/Reimpl/BaseSystem.h"
 diff --git a/OpenOVR/Reimpl/BaseCompositor.cpp b/OpenOVR/Reimpl/BaseCompositor.cpp
-index da173a8..0b0b46e 100644
+index da173a8..61f9ac8 100644
 --- a/OpenOVR/Reimpl/BaseCompositor.cpp
 +++ b/OpenOVR/Reimpl/BaseCompositor.cpp
-@@ -47,6 +47,9 @@ BaseCompositor::~BaseCompositor()
+@@ -1,4 +1,5 @@
+ #include "stdafx.h"
++#include <atomic>
+ #include <numbers>
+ #define BASE_IMPL
+ 
+@@ -47,6 +48,9 @@ BaseCompositor::~BaseCompositor()
  {
  }
  
 +extern bool oc_auto_recenter();
-+extern bool oc_recenter_pending;
++extern std::atomic<bool> oc_recenter_pending;
 +
  void BaseCompositor::SetTrackingSpace(ETrackingUniverseOrigin eOrigin)
  {
  	XrReferenceSpaceType origin = XR_REFERENCE_SPACE_TYPE_STAGE;
-@@ -76,7 +79,19 @@ ovr_enum_t BaseCompositor::WaitGetPoses(TrackedDevicePose_t* renderPoseArray, ui
+@@ -76,7 +80,18 @@ ovr_enum_t BaseCompositor::WaitGetPoses(TrackedDevicePose_t* renderPoseArray, ui
  
  	BackendManager::Instance().WaitForTrackingData();
  
@@ -61,8 +75,7 @@ index da173a8..0b0b46e 100644
 +		recentered = oc_auto_recenter();
 +	else if (recentered && oc_recenter_pending && GetTrackingSpace() == TrackingUniverseStanding) {
 +		// The user recentred from the system (Quest button), so centre again on where they are now
-+		oc_recenter_pending = false;
-+		oc_auto_recenter();
++		oc_recenter_pending = !oc_auto_recenter(); // if the head pose is not valid yet, try again next frame
 +	}
 +
 +	return ret;
@@ -82,23 +95,37 @@ index da173a8..0b0b46e 100644
  
  void BaseCompositor::GetCumulativeStats(OOVR_Compositor_CumulativeStats* pStats, uint32_t nStatsSizeInBytes)
 diff --git a/OpenOVR/Reimpl/BaseSystem.cpp b/OpenOVR/Reimpl/BaseSystem.cpp
-index 60b5264..087133b 100644
+index 60b5264..770aa3b 100644
 --- a/OpenOVR/Reimpl/BaseSystem.cpp
 +++ b/OpenOVR/Reimpl/BaseSystem.cpp
-@@ -219,11 +219,46 @@ bool BaseSystem::SetDisplayVisibility(bool bIsVisibleOnDesktop)
+@@ -1,5 +1,6 @@
+ #include "logging.h"
+ #include "stdafx.h"
++#include <atomic>
+ #define BASE_IMPL
+ #include "BaseCompositor.h"
+ #include "BaseInput.h"
+@@ -219,11 +220,53 @@ bool BaseSystem::SetDisplayVisibility(bool bIsVisibleOnDesktop)
  	return false; // Always render in direct mode
  }
  
-+// Set when the system says the reference spaces moved (the user pressed recenter)
-+bool oc_recenter_pending = false;
++// Set when the system says the reference spaces moved (the user pressed recenter). Written by the event pump,
++// read by the frame thread.
++std::atomic<bool> oc_recenter_pending = false;
 +
 +// Move the standing origin to the head. The head ends up in the middle, facing the way it
 +// faces now, at the height it has. Returns false until the head pose is valid.
-+// shortcut: the old space handle is leaked on every call (a few per run), nothing destroys it.
++// shortcut: the old space handle is leaked on every call (a few per run). Keep it that way: other threads may still hold it,
++// so destroying it here would be a use-after-free.
 +bool oc_auto_recenter()
 +{
++	// The untouched stage space. The new origin is built from the head's pose in the stage, so every recenter starts
++	// from the same base and the earlier offset and yaw do not stack up wrongly. The first call runs before floorSpace
++	// is ever replaced, so it is still the plain stage then.
++	static XrSpace stageSpace = xr_gbl->floorSpace;
++
 +	XrSpaceLocation location{ XR_TYPE_SPACE_LOCATION, nullptr, 0, {} };
-+	if (XR_FAILED(xrLocateSpace(xr_gbl->viewSpace, xr_gbl->floorSpace, xr_gbl->GetBestTime(), &location)))
++	if (XR_FAILED(xrLocateSpace(xr_gbl->viewSpace, stageSpace, xr_gbl->GetBestTime(), &location)))
 +		return false;
 +	const XrSpaceLocationFlags need = XR_SPACE_LOCATION_POSITION_VALID_BIT | XR_SPACE_LOCATION_ORIENTATION_VALID_BIT;
 +	if ((location.locationFlags & need) != need)

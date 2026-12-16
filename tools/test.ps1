@@ -528,11 +528,11 @@ try {
 
         $watcher = Start-Process -FilePath $exeFullPath -ArgumentList @('--launch', '--oc', '--wait', $q) -PassThru -WindowStyle Hidden
         Start-Sleep -Seconds 3                                                      # the first process is long gone by now
-        $second = Start-Process -FilePath $secondExe -ArgumentList @('-n', '8', '127.0.0.1') -PassThru -WindowStyle Hidden
-        Start-Sleep -Seconds 6
+        $second = Start-Process -FilePath $secondExe -ArgumentList @('-n', '50', '127.0.0.1') -PassThru -WindowStyle Hidden
+        Start-Sleep -Seconds 36                                                     # past the 30 s quiet window, so a plain timer cannot pass
         if ($second.HasExited) { $failures.Add('test setup: second process ended too early') }
         if ((Get-FileSha256 $dllPath) -ne $bundledOcHash) { $failures.Add('DLL was put back while the second process was still running') }
-        if (-not $watcher.WaitForExit(90000)) { $failures.Add('launcher --wait did not finish within 90 seconds') }
+        if (-not $watcher.WaitForExit(150000)) { $failures.Add('launcher --wait did not finish within 150 seconds') }
         elseif ((Get-FileSha256 $dllPath) -ne $origDllHash) { $failures.Add('DLL was not put back after everything closed') }
     } catch {
         $failures.Add($_.Exception.Message)
@@ -569,6 +569,84 @@ try {
         if ($running -and -not $running.HasExited) { Stop-Process -Id $running.Id -Force }
     }
     Write-CaseResult -Name 'refuses-already-running-game' -Failures $failures.ToArray()
+
+    # 14. Paths that are not a plain local game exe are refused before anything touches the disk or the network
+    $failures = New-Object 'System.Collections.Generic.List[string]'
+    try {
+        foreach ($bad in @('//server/share/G.exe', '\\server\share\G.exe', ('{0}\G.exe' -f [IO.Path]::GetPathRoot($tempRoot).TrimEnd('\')))) {
+            $res = Invoke-Launcher -ExePath $exeFullPath -CliArgs @('--launch', '--oc', ('"{0}"' -f $bad))
+            if ($res.ExitCode -ne 1) { $failures.Add("$bad exited $($res.ExitCode), expected 1") }
+            if ($res.StdErr -notmatch 'Not a local game exe|own folder') { $failures.Add("$bad gave a different message: '$($res.StdErr.Trim())'") }
+        }
+    } catch {
+        $failures.Add($_.Exception.Message)
+    }
+    Write-CaseResult -Name 'refuses-network-and-drive-root-paths' -Failures $failures.ToArray()
+
+    # 15. A game that ships its own OpenComposite DLL, with no backup of ours, is left alone
+    $failures = New-Object 'System.Collections.Generic.List[string]'
+    try {
+        $case15Dir = Join-Path $tempRoot 'case15-own-oc'
+        $null = New-Item -ItemType Directory -Path $case15Dir -Force
+        $gameExe = Join-Path $case15Dir 'G.exe'
+        $dllPath = Join-Path $case15Dir 'openvr_api.dll'
+        Copy-Item -LiteralPath $srcExe -Destination $gameExe
+        Copy-Item -LiteralPath $bundledOcDll -Destination $dllPath
+        Add-TrailingByte $dllPath                                                  # an OpenComposite build that is not ours
+        $before = Get-FileSha256 $dllPath
+        $res = Invoke-Launcher -ExePath $exeFullPath -CliArgs @('--launch', '--oc', '--wait', ('"{0}"' -f $gameExe))
+        if ((Get-FileSha256 $dllPath) -ne $before) { $failures.Add('the 3rd-party OpenComposite DLL was replaced') }
+        if (Test-Path -LiteralPath ($dllPath + '.vdxr-bak')) { $failures.Add('a backup was made of a DLL we did not swap') }
+    } catch {
+        $failures.Add($_.Exception.Message)
+    }
+    Write-CaseResult -Name 'own-opencomposite-left-alone' -Failures $failures.ToArray()
+
+    # 16. A game with only a 32-bit openvr_api.dll is refused and nothing changes
+    $failures = New-Object 'System.Collections.Generic.List[string]'
+    try {
+        $dll32 = 'C:\Windows\SysWOW64\version.dll'
+        if (Test-Path -LiteralPath $dll32) {
+            $case16Dir = Join-Path $tempRoot 'case16-32bit'
+            $null = New-Item -ItemType Directory -Path $case16Dir -Force
+            $gameExe = Join-Path $case16Dir 'G.exe'
+            $dllPath = Join-Path $case16Dir 'openvr_api.dll'
+            Copy-Item -LiteralPath $srcExe -Destination $gameExe
+            Copy-Item -LiteralPath $dll32 -Destination $dllPath
+            $before = Get-FileSha256 $dllPath
+            $res = Invoke-Launcher -ExePath $exeFullPath -CliArgs @('--launch', '--oc', ('"{0}"' -f $gameExe))
+            if ($res.ExitCode -ne 1) { $failures.Add("exited $($res.ExitCode), expected 1") }
+            if ((Get-FileSha256 $dllPath) -ne $before) { $failures.Add('the 32-bit DLL was changed') }
+            if (@(Get-ChildItem -LiteralPath $case16Dir -Force | Where-Object { $_.Name -like '*.vdxr-*' }).Count -gt 0) { $failures.Add('files left behind') }
+        }
+    } catch {
+        $failures.Add($_.Exception.Message)
+    }
+    Write-CaseResult -Name 'refuses-32bit-only-game' -Failures $failures.ToArray()
+
+    # 17. Two launches of one game at the same moment never lose the original DLL
+    $failures = New-Object 'System.Collections.Generic.List[string]'
+    try {
+        $case17Dir = Join-Path $tempRoot 'case17-two-launches'
+        $null = New-Item -ItemType Directory -Path $case17Dir -Force
+        $gameExe = Join-Path $case17Dir 'G.exe'
+        $dllPath = Join-Path $case17Dir 'openvr_api.dll'
+        Copy-Item -LiteralPath $srcExe -Destination $gameExe
+        Copy-Item -LiteralPath $srcVersionDll -Destination $dllPath
+        $q = '"{0}"' -f $gameExe
+        for ($round = 1; $round -le 5; $round++) {
+            $a = Start-Process -FilePath $exeFullPath -ArgumentList @('--launch', '--oc', $q) -PassThru -WindowStyle Hidden
+            $b = Start-Process -FilePath $exeFullPath -ArgumentList @('--launch', '--oc', $q) -PassThru -WindowStyle Hidden
+            $null = $a.WaitForExit(60000); $null = $b.WaitForExit(60000)
+            $bak = $dllPath + '.vdxr-bak'
+            if (-not (Test-Path -LiteralPath $bak) -or (Get-FileSha256 $bak) -ne $origDllHash) { $failures.Add("round ${round}: the backup is not the original"); break }
+            $null = Invoke-Launcher -ExePath $exeFullPath -CliArgs @('--restore', $q)
+            if ((Get-FileSha256 $dllPath) -ne $origDllHash) { $failures.Add("round ${round}: the original was not restored"); break }
+        }
+    } catch {
+        $failures.Add($_.Exception.Message)
+    }
+    Write-CaseResult -Name 'two-launches-keep-the-original' -Failures $failures.ToArray()
 } finally {
     foreach ($junction in $createdJunctions) {
         if (Test-Path -LiteralPath $junction) {

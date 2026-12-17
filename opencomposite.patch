@@ -94,6 +94,60 @@ index da173a8..61f9ac8 100644
  }
  
  void BaseCompositor::GetCumulativeStats(OOVR_Compositor_CumulativeStats* pStats, uint32_t nStatsSizeInBytes)
+diff --git a/OpenOVR/Reimpl/BaseInput.cpp b/OpenOVR/Reimpl/BaseInput.cpp
+index 1091a21..6e1c019 100644
+--- a/OpenOVR/Reimpl/BaseInput.cpp
++++ b/OpenOVR/Reimpl/BaseInput.cpp
+@@ -249,6 +249,12 @@ template <typename T>
+ std::string BaseInput::Registry<T>::ShortenOrLookupName(const std::string& longName)
+ {
+ 	std::string ret = lowerStr(longName);
++	// SteamVR treats a space and an underscore in an action name as the same. Unreal's generated manifest says
++	// "RightInteract axis" while its binding files say "rightinteract_axis", so match them or the bindings are skipped.
++	for (char& c : ret) {
++		if (c == ' ')
++			c = '_';
++	}
+ 	if (ret.size() > maxNameSize - 1) {
+ 		auto iter = longNames.find(ret);
+ 		if (iter == longNames.end()) {
+@@ -262,9 +268,10 @@ std::string BaseInput::Registry<T>::ShortenOrLookupName(const std::string& longN
+ 			// name has already been shortened before - find the shortened version
+ 			auto iter2 = handlesByName.find(iter->second);
+ 
+-			// if it's in the longNames map, it has to be in the handlesByName map
+-			// otherwise something probably went wrong
+-			OOVR_FALSE_ABORT(iter2 != handlesByName.end());
++			// A binding file can name a long action that is not in the manifest. It is only in longNames then, so hand
++			// back the shortened name and let the caller skip it as a missing action, as it did the first time.
++			if (iter2 == handlesByName.end())
++				return iter->second;
+ 
+ 			// return shortened name
+ 			return iter2->first;
+@@ -626,6 +633,12 @@ EVRInputError BaseInput::SetActionManifestPath(const char* pchActionManifestPath
+ 			path = customPath.string();
+ 		}
+ 
++		// Some games list an empty default file and a real one for the same controller (Saints & Sinners has
++		// oculus_touch.json and oculus_touch_TWD.json). Skip the empty one, or it takes the profile and the real file never loads.
++		Json::Value peek;
++		if (ReadJson(utf8to16(path), peek) && peek["bindings"].isObject() && peek["bindings"].empty())
++			continue;
++
+ 		// look if we know about this OpenVR name
+ 		// have to loop through every binding type because default_bindings is an array for some reason
+ 		auto iter = OpenVRNameToProfile.find(controller_type);
+@@ -873,7 +886,8 @@ void BaseInput::LoadBindingsSet(const InteractionProfile& profile, const std::st
+ 						info.subactionPaths = allSubactionPaths.data();
+ 						info.countSubactionPaths = allSubactionPaths.size();
+ 						std::string extends_name = forceActionKey + "-grip-force-extra";
+-						strcpy_arr(info.actionName, extends_name.c_str());
++						// Action names only allow a-z, 0-9 and - _ . /, so escape this one like the other action names
++						strcpy_arr(info.actionName, escapePathString(extends_name).c_str());
+ 						info.actionType = XR_ACTION_TYPE_FLOAT_INPUT;
+ 						strcpy_arr(info.localizedActionName, extends_name.c_str());
+ 						OOVR_FAILED_XR_ABORT(xrCreateAction(action->set->xr, &info, &forceAction));
 diff --git a/OpenOVR/Reimpl/BaseOverlay.cpp b/OpenOVR/Reimpl/BaseOverlay.cpp
 index f095f4e..77d07e0 100644
 --- a/OpenOVR/Reimpl/BaseOverlay.cpp

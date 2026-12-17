@@ -1,5 +1,8 @@
 using System.Diagnostics;
+using System.Runtime.InteropServices;
+using System.Security.Cryptography.X509Certificates;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 
 const string Runtime = @"C:\Program Files\Virtual Desktop Streamer\OpenXR\virtualdesktop-openxr.json";
 const string Runtime32 = @"C:\Program Files\Virtual Desktop Streamer\OpenXR\virtualdesktop-openxr-32.json"; // 32-bit games need this one
@@ -8,7 +11,7 @@ var store = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.App
 var ocDll = Path.Combine(AppContext.BaseDirectory, "opencomposite", "openvr_api.dll");
 const string Bak = ".vdxr-bak";
 // Pinned: only this exact OpenComposite build is ever copied into a game, so a swapped file next to the app is refused.
-const string OcSha256 = "a32f5e4b6a1db6740db58272aa2eb614e285c5eca581607143da07c7b195a6df";
+const string OcSha256 = "0fa4e8c6b97402b4342a8e9294ef3df9a789553b94d1eac6c7fba033d657e496";
 
 // Only absolute, local .exe paths are accepted, whether they come from the list file or the command line.
 string CheckExe(string exe)
@@ -164,12 +167,117 @@ void RestoreWhenDone(string exe, Process p)
     }
 }
 
+// The same start as Virtual Desktop's Games tab, for games that ship their own Oculus plugin. Virtual Desktop starts such a
+// game itself and loads its injector into it, which hands the game Virtual Desktop's Oculus runtime (Quest controllers,
+// native recentre). A game started by hand never gets that, so load the same signed DLL into it ourselves.
+const string VdInjector = @"C:\Program Files\Virtual Desktop Streamer\VirtualDesktop.Injector64.dll";
+
+// Online games are never touched: loading a DLL into a game with anti-cheat can get the player banned.
+// shortcut: name-based and only the game's own folder, so an anti-cheat that is named differently or sits above it is missed.
+var antiCheat = new Regex(@"^(EasyAntiCheat|BattlEye|BEService|BEClient|BEDaisy|PnkBstr|npgg|xigncode|vgc\b|vgk|FACEIT|Ricochet|VRChat)", RegexOptions.IgnoreCase);
+bool HasAntiCheat(string dir) => Directory.EnumerateFileSystemEntries(dir, "*", walk).Any(f => antiCheat.IsMatch(Path.GetFileName(f)));
+
+// Only the real injector: in Virtual Desktop's folder, not a link, validly signed by Virtual Desktop.
+bool VdInjectorOk()
+{
+    try
+    {
+        if (!File.Exists(VdInjector) || new FileInfo(VdInjector).Attributes.HasFlag(FileAttributes.ReparsePoint)) return false;
+#pragma warning disable SYSLIB0057 // no replacement reads a signature from a file; WinVerifyTrust above already proved it valid, this only names the signer
+        return Native.TrustOk(VdInjector) && X509Certificate.CreateFromSignedFile(VdInjector).Subject.Contains("O=\"Virtual Desktop, Inc\"", StringComparison.Ordinal);
+#pragma warning restore SYSLIB0057
+    }
+    catch { return false; }
+}
+
+// A game that ships its own 64-bit Oculus plugin accepts Virtual Desktop's Oculus runtime. Online games and a missing or unsigned injector fall back to the normal launch.
+// Unreal keeps the plugin 7 folders down (Engine\Binaries\ThirdParty\Oculus\OVRPlugin\OVRPlugin\Win64), deeper than the usual scan.
+var deepWalk = new EnumerationOptions { RecurseSubdirectories = true, MaxRecursionDepth = 9, IgnoreInaccessible = true, AttributesToSkip = FileAttributes.ReparsePoint };
+bool OculusNative(string exe)
+{
+    var dir = Path.GetDirectoryName(exe)!;
+    return Is64(exe) && Directory.EnumerateFiles(dir, "OVRPlugin.dll", deepWalk).Any(Is64) && !HasAntiCheat(dir) && VdInjectorOk();
+}
+
+// Steam sets SteamAppId and SteamGameId for the games it starts, and some games will not start properly without them.
+// For a game inside a Steam library, read its id from Steam's own appmanifest file. Only set for the game's own process.
+// shortcut: only games under steamapps\common; a game elsewhere gets no id.
+string? SteamId(string exe)
+{
+    try
+    {
+        var m = Regex.Match(exe, @"^(?<lib>.*\\steamapps)\\common\\(?<game>[^\\]+)\\", RegexOptions.IgnoreCase);
+        if (!m.Success) return null;
+        var installDir = new Regex("\"installdir\"\\s+\"" + Regex.Escape(m.Groups["game"].Value) + "\"", RegexOptions.IgnoreCase);
+        foreach (var acf in Directory.EnumerateFiles(m.Groups["lib"].Value, "appmanifest_*.acf"))
+        {
+            var id = Regex.Match(Path.GetFileName(acf), @"^appmanifest_(\d{1,10})\.acf$", RegexOptions.IgnoreCase).Groups[1];
+            if (id.Success && installDir.IsMatch(File.ReadAllText(acf))) return id.Value;
+        }
+    }
+    catch { } // no id is no worse than before
+    return null;
+}
+void SetSteamIds(ProcessStartInfo psi, string exe)
+{
+    if (SteamId(exe) is not string id) return;
+    psi.Environment["SteamAppId"] = id;
+    psi.Environment["SteamGameId"] = id;
+}
+
+// Load the injector into every game process that starts from the game's folder, for 90 s after the launch. Steam games start
+// through a stub exe and Steam, so the real game is a later process. Each process is looked at once, and only after its
+// loader has started. The command line (--wait) also stays until the game has closed: nothing from it running for 15 s.
+void InjectGameProcesses(string dir, bool untilClosed = false)
+{
+    var prefix = dir.TrimEnd('\\') + @"\";
+    var seen = new HashSet<int>();
+    var injected = new HashSet<int>();
+    var lastAlive = DateTime.Now;
+    for (var end = DateTime.Now.AddSeconds(90); DateTime.Now < end || (untilClosed && injected.Count > 0); Thread.Sleep(100))
+    {
+        var all = Process.GetProcesses();
+        foreach (var q in all)
+        {
+            try
+            {
+                if (seen.Contains(q.Id) || q.MainModule?.FileName is not string f) continue; // not readable yet: look again next time
+                if (!f.StartsWith(prefix, StringComparison.OrdinalIgnoreCase) || notGameExe.IsMatch(Path.GetFileName(f))) { seen.Add(q.Id); continue; }
+                if (!q.Modules.Cast<ProcessModule>().Any(m => m.ModuleName.Equals("KERNEL32.DLL", StringComparison.OrdinalIgnoreCase))) continue;
+                seen.Add(q.Id);
+                if (Native.LoadDll(q.Id, VdInjector)) injected.Add(q.Id);
+            }
+            catch { }
+        }
+        if (injected.Any(id => all.Any(q => q.Id == id))) lastAlive = DateTime.Now;
+        else if (injected.Count > 0 && DateTime.Now - lastAlive > TimeSpan.FromSeconds(15)) { foreach (var q in all) q.Dispose(); return; }
+        foreach (var q in all) q.Dispose();
+    }
+}
+
 // Launch with the runtime forced to VDXR for this process only; the system-wide setting is untouched.
 // OpenComposite is applied automatically to SteamVR-only games, and any earlier swap is undone for the rest.
+// A game with its own Oculus plugin (and no anti-cheat) starts the way the Games tab starts it instead.
 void Launch(string exe, string args = "", bool forceOc = false, bool wait = false)
 {
     exe = CheckExe(exe);
     if (!File.Exists(exe)) throw new FileNotFoundException("The game's exe was not found.", exe);
+    if (!forceOc && OculusNative(exe))
+    {
+        var gameDir = Path.GetDirectoryName(exe)!;
+        RestoreOc(exe); // an earlier OpenComposite swap would still be in the game folder
+        if (args == "" && SteamId(exe) is string steamId)
+            Process.Start(new ProcessStartInfo("steam://rungameid/" + steamId) { UseShellExecute = true })?.Dispose(); // Steam starts it with the game's own launch options; the watcher below finds the process by its folder
+        else
+        {
+            var opsi = new ProcessStartInfo(exe, args) { UseShellExecute = false, WorkingDirectory = gameDir }; // no XR_RUNTIME_JSON: the game uses Virtual Desktop's Oculus runtime
+            SetSteamIds(opsi, exe);
+            Process.Start(opsi)?.Dispose();
+        }
+        if (wait) InjectGameProcesses(gameDir, untilClosed: true);
+        else new Thread(() => InjectGameProcesses(gameDir)) { IsBackground = true }.Start();
+        return;
+    }
     var runtime = Is64(exe) ? Runtime : Runtime32;
     if (!File.Exists(runtime)) throw new FileNotFoundException("VDXR was not found. Install Virtual Desktop Streamer and try again.", runtime);
     bool swapped = forceOc || NeedsOc(exe);
@@ -177,6 +285,7 @@ void Launch(string exe, string args = "", bool forceOc = false, bool wait = fals
     if (swapped) ApplyOc(exe); else RestoreOc(exe);
     var psi = new ProcessStartInfo(exe, args) { UseShellExecute = false, WorkingDirectory = Path.GetDirectoryName(exe)! };
     psi.Environment["XR_RUNTIME_JSON"] = runtime;
+    SetSteamIds(psi, exe);
     Process? p;
     try { p = Process.Start(psi); }
     catch { if (swapped) RestoreOc(exe); throw; } // the game never started, so leave its folder as it was
@@ -185,13 +294,14 @@ void Launch(string exe, string args = "", bool forceOc = false, bool wait = fals
     else new Thread(() => RestoreWhenDone(exe, p)) { IsBackground = true }.Start();
 }
 
-// CLI: --launch [--oc] [--wait] <exe> [args...] (--oc forces the swap, --wait stays until the game closes and restores)  |   --restore <exe>   |   --scan <folder>   |   --needs-oc <exe>
-if (args.Length >= 2 && args[0] is "--scan" or "--needs-oc" or "--restore" or "--launch")
+// CLI: --launch [--oc] [--wait] <exe> [args...] (--oc forces the swap, --wait stays until the game closes and restores)  |   --restore <exe>   |   --scan <folder>   |   --needs-oc <exe>   |   --oculus-native <exe>
+if (args.Length >= 2 && args[0] is "--scan" or "--needs-oc" or "--oculus-native" or "--restore" or "--launch")
 {
     try
     {
         if (args[0] == "--scan") FindVrGames(args[1]).ForEach(Console.WriteLine);
         else if (args[0] == "--needs-oc") Console.WriteLine(NeedsOc(CheckExe(args[1])));
+        else if (args[0] == "--oculus-native") Console.WriteLine(OculusNative(CheckExe(args[1])));
         else if (args[0] == "--restore") RestoreOc(args[1]);
         else
         {
@@ -288,3 +398,70 @@ Application.Run(form);
 ui.SetApartmentState(ApartmentState.STA);
 ui.Start();
 ui.Join();
+
+// Windows calls for the Games-tab style launch: check a file's signature, and load a DLL into a running process.
+static class Native
+{
+    [DllImport("kernel32.dll", SetLastError = true)] static extern IntPtr OpenProcess(uint access, bool inherit, int pid);
+    [DllImport("kernel32.dll", SetLastError = true)] static extern IntPtr VirtualAllocEx(IntPtr p, IntPtr addr, UIntPtr size, uint type, uint protect);
+    [DllImport("kernel32.dll", SetLastError = true)] static extern bool VirtualFreeEx(IntPtr p, IntPtr addr, UIntPtr size, uint type);
+    [DllImport("kernel32.dll", SetLastError = true)] static extern bool WriteProcessMemory(IntPtr p, IntPtr addr, byte[] buf, UIntPtr n, out UIntPtr written);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern IntPtr GetModuleHandleW(string name);
+    [DllImport("kernel32.dll", CharSet = CharSet.Ansi, SetLastError = true)] static extern IntPtr GetProcAddress(IntPtr module, string name);
+    [DllImport("kernel32.dll", SetLastError = true)] static extern IntPtr CreateRemoteThread(IntPtr p, IntPtr attr, UIntPtr stack, IntPtr start, IntPtr param, uint flags, out uint id);
+    [DllImport("kernel32.dll")] static extern uint WaitForSingleObject(IntPtr h, uint ms);
+    [DllImport("kernel32.dll")] static extern bool GetExitCodeThread(IntPtr h, out uint code);
+    [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);
+
+    // Create thread, query, VM operation, VM read, VM write: the least that loading a DLL needs.
+    const uint Access = 0x0002 | 0x0400 | 0x0008 | 0x0010 | 0x0020;
+
+    // Loads the DLL into the process with LoadLibraryW. Returns true when Windows loaded it. 64-bit processes only.
+    public static bool LoadDll(int pid, string dll)
+    {
+        var proc = OpenProcess(Access, false, pid);
+        if (proc == IntPtr.Zero) return false;
+        IntPtr mem = IntPtr.Zero, thread = IntPtr.Zero;
+        try
+        {
+            var bytes = System.Text.Encoding.Unicode.GetBytes(dll + "\0");
+            mem = VirtualAllocEx(proc, IntPtr.Zero, (UIntPtr)(uint)bytes.Length, 0x3000, 0x04); // reserve and commit, read/write
+            if (mem == IntPtr.Zero || !WriteProcessMemory(proc, mem, bytes, (UIntPtr)(uint)bytes.Length, out _)) return false;
+            var loadLibrary = GetProcAddress(GetModuleHandleW("kernel32.dll"), "LoadLibraryW"); // kernel32 sits at the same address in every process
+            thread = CreateRemoteThread(proc, IntPtr.Zero, UIntPtr.Zero, loadLibrary, mem, 0, out _);
+            if (thread == IntPtr.Zero) return false;
+            if (WaitForSingleObject(thread, 8000) != 0) { mem = IntPtr.Zero; return false; } // timed out: the thread may still read the path, so leave that memory alone
+            return GetExitCodeThread(thread, out var handle) && handle != 0;
+        }
+        finally
+        {
+            if (thread != IntPtr.Zero) CloseHandle(thread);
+            if (mem != IntPtr.Zero) VirtualFreeEx(proc, mem, UIntPtr.Zero, 0x8000);
+            CloseHandle(proc);
+        }
+    }
+
+    [DllImport("wintrust.dll", CharSet = CharSet.Unicode)] static extern int WinVerifyTrust(IntPtr hwnd, ref Guid action, ref TrustData data);
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)] struct TrustFile { public int Size; public string Path; public IntPtr File, Subject; }
+    [StructLayout(LayoutKind.Sequential)]
+    struct TrustData
+    {
+        public int Size; public IntPtr PolicyData, SipData; public int UiChoice, RevocationChecks, UnionChoice; public IntPtr FileInfo;
+        public int StateAction; public IntPtr StateData, Url; public int ProvFlags, UiContext; public IntPtr SignatureSettings;
+    }
+
+    // True when Windows says the file has a valid signature that matches its contents (no network, no revocation lookup).
+    public static bool TrustOk(string path)
+    {
+        var file = new TrustFile { Size = Marshal.SizeOf<TrustFile>(), Path = path };
+        var filePtr = Marshal.AllocHGlobal(Marshal.SizeOf<TrustFile>());
+        try
+        {
+            Marshal.StructureToPtr(file, filePtr, false);
+            var data = new TrustData { Size = Marshal.SizeOf<TrustData>(), UiChoice = 2, UnionChoice = 1, FileInfo = filePtr }; // no UI, a file
+            var action = new Guid("00AAC56B-CD44-11d0-8CC2-00C04FC295EE"); // WINTRUST_ACTION_GENERIC_VERIFY_V2
+            return WinVerifyTrust(new IntPtr(-1), ref action, ref data) == 0;
+        }
+        finally { Marshal.DestroyStructure<TrustFile>(filePtr); Marshal.FreeHGlobal(filePtr); } // destroy frees the path string copied in above
+    }
+}

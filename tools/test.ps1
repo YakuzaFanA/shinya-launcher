@@ -647,6 +647,83 @@ try {
         $failures.Add($_.Exception.Message)
     }
     Write-CaseResult -Name 'two-launches-keep-the-original' -Failures $failures.ToArray()
+
+    # 18. Which games get the Games-tab style launch: Oculus plugin yes (even 7 folders down), anti-cheat or no plugin no.
+    #     Needs Virtual Desktop's signed injector on this PC, so it passes without checking when that is missing.
+    $failures = New-Object 'System.Collections.Generic.List[string]'
+    $vdInjector = 'C:\Program Files\Virtual Desktop Streamer\VirtualDesktop.Injector64.dll'
+    $vdInstalled = (Test-Path -LiteralPath $vdInjector) -and ((Get-AuthenticodeSignature -LiteralPath $vdInjector).Status -eq 'Valid')
+    try {
+        if ($vdInstalled) {
+            $plugin = 'Engine\Binaries\ThirdParty\Oculus\OVRPlugin\OVRPlugin\Win64'
+            $cases = @(
+                @{ Name = 'plugin';          Plugin = $true;  Extra = $null;                  Expect = 'True'  },
+                @{ Name = 'no-plugin';       Plugin = $false; Extra = $null;                  Expect = 'False' },
+                @{ Name = 'easyanticheat';   Plugin = $true;  Extra = 'EasyAntiCheat\x.dll';  Expect = 'False' },
+                @{ Name = 'battleye';        Plugin = $true;  Extra = 'BattlEye\BEClient.dll'; Expect = 'False' },
+                @{ Name = 'vrchat';          Plugin = $true;  Extra = 'VRChat.exe';           Expect = 'False' }
+            )
+            foreach ($c in $cases) {
+                $dir = Join-Path $tempRoot ("case18-{0}" -f $c.Name)
+                $null = New-Item -ItemType Directory -Path $dir -Force
+                $gameExe = Join-Path $dir 'G.exe'
+                Copy-Item -LiteralPath $srcExe -Destination $gameExe
+                if ($c.Plugin) {
+                    $null = New-Item -ItemType Directory -Path (Join-Path $dir $plugin) -Force
+                    Copy-Item -LiteralPath $srcVersionDll -Destination (Join-Path $dir "$plugin\OVRPlugin.dll")
+                }
+                if ($c.Extra) {
+                    $extra = Join-Path $dir $c.Extra
+                    $null = New-Item -ItemType Directory -Path (Split-Path $extra) -Force
+                    Copy-Item -LiteralPath $srcVersionDll -Destination $extra
+                }
+                $res = Invoke-Launcher -ExePath $exeFullPath -CliArgs @('--oculus-native', ('"{0}"' -f $gameExe))
+                if ($res.StdOut.Trim() -ne $c.Expect) { $failures.Add("$($c.Name): said '$($res.StdOut.Trim())', expected $($c.Expect)") }
+            }
+        }
+    } catch {
+        $failures.Add($_.Exception.Message)
+    }
+    Write-CaseResult -Name 'oculus-native-only-for-plugin-games-without-anticheat' -Failures $failures.ToArray()
+
+    # 19. A plugin game gets Virtual Desktop's injector, its openvr_api.dll is left as it was, and an anti-cheat game gets nothing
+    $failures = New-Object 'System.Collections.Generic.List[string]'
+    try {
+        if ($vdInstalled) {
+            $plugin = 'Engine\Binaries\ThirdParty\Oculus\OVRPlugin\OVRPlugin\Win64'
+            foreach ($withAntiCheat in @($false, $true)) {
+                $dir = Join-Path $tempRoot ("case19-{0}" -f $(if ($withAntiCheat) { 'anticheat' } else { 'plugin' }))
+                $null = New-Item -ItemType Directory -Path (Join-Path $dir $plugin) -Force
+                $gameExe = Join-Path $dir 'G.exe'
+                $dllPath = Join-Path $dir 'openvr_api.dll'
+                Copy-Item -LiteralPath (Join-Path $sysDir 'ping.exe') -Destination $gameExe     # stays alive for a few seconds
+                Copy-Item -LiteralPath $srcVersionDll -Destination (Join-Path $dir "$plugin\OVRPlugin.dll")
+                Copy-Item -LiteralPath $srcVersionDll -Destination $dllPath
+                # a plain Oculus game also has openvr_api.dll; an OpenXR loader beside it keeps the anti-cheat case from needing a swap
+                if ($withAntiCheat) {
+                    $null = New-Item -ItemType Directory -Path (Join-Path $dir 'EasyAntiCheat') -Force
+                    Copy-Item -LiteralPath $srcWininetDll -Destination (Join-Path $dir 'openxr_loader.dll')
+                }
+                $q = '"{0}"' -f $gameExe
+                $launcher = Start-Process -FilePath $exeFullPath -ArgumentList @('--launch', '--wait', $q, '-n', '8', '127.0.0.1') -PassThru -WindowStyle Hidden
+                Start-Sleep -Seconds 4
+                $game = Get-Process -Name 'G' -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $gameExe } | Select-Object -First 1
+                if (-not $game) { $failures.Add("anticheat=${withAntiCheat}: the game did not start") }
+                else {
+                    $hasInjector = [bool](@($game.Modules) | Where-Object { $_.ModuleName -eq 'VirtualDesktop.Injector64.dll' })
+                    if ($withAntiCheat -and $hasInjector) { $failures.Add('the anti-cheat game was given the injector') }
+                    if (-not $withAntiCheat -and -not $hasInjector) { $failures.Add('the plugin game was not given the injector') }
+                }
+                $null = $launcher.WaitForExit(90000)
+                if (-not $launcher.HasExited) { Stop-Process -Id $launcher.Id -Force; $failures.Add("anticheat=${withAntiCheat}: the launcher did not stop after the game closed") }
+                if ((Get-FileSha256 $dllPath) -ne $origDllHash -and -not $withAntiCheat) { $failures.Add('the plugin game''s openvr_api.dll was changed') }
+                if (-not $withAntiCheat -and (Test-Path -LiteralPath ($dllPath + '.vdxr-bak'))) { $failures.Add('a backup was made for the plugin game') }
+            }
+        }
+    } catch {
+        $failures.Add($_.Exception.Message)
+    }
+    Write-CaseResult -Name 'plugin-game-gets-the-injector-and-anticheat-game-does-not' -Failures $failures.ToArray()
 } finally {
     foreach ($junction in $createdJunctions) {
         if (Test-Path -LiteralPath $junction) {

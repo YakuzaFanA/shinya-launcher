@@ -94,6 +94,30 @@ index da173a8..61f9ac8 100644
  }
  
  void BaseCompositor::GetCumulativeStats(OOVR_Compositor_CumulativeStats* pStats, uint32_t nStatsSizeInBytes)
+diff --git a/OpenOVR/Reimpl/BaseOverlay.cpp b/OpenOVR/Reimpl/BaseOverlay.cpp
+index f095f4e..77d07e0 100644
+--- a/OpenOVR/Reimpl/BaseOverlay.cpp
++++ b/OpenOVR/Reimpl/BaseOverlay.cpp
+@@ -144,8 +144,17 @@ int BaseOverlay::_BuildLayers(XrCompositionLayerBaseHeader* sceneLayer, XrCompos
+ 			overlay.layerQuad.size.height = overlay.widthMeters * overlay.overlayTransform[1][1] / aspect;
+ 
+ 			// Finally, add it to the list of layers to be sent to LibOVR
+-			overlay.layerQuad.pose = { { 0.f, 0.f, 0.f, 1.f },
+-				{ overlay.overlayTransform[0][3], overlay.overlayTransform[1][3], overlay.overlayTransform[2][3] } };
++			if (overlay.transformType == VROverlayTransform_TrackedDeviceRelative && overlay.transformData.deviceRelative.device == k_unTrackedDeviceIndex_Hmd) {
++				// Head-locked overlay (loading screens, intros): sit in view space, so it follows the head instead of
++				// staying where the stage origin is (the floor). shortcut: position only, the rotation is ignored.
++				const HmdMatrix34_t& m = overlay.transformData.deviceRelative.offset;
++				overlay.layerQuad.space = xr_gbl->viewSpace;
++				overlay.layerQuad.pose = { { 0.f, 0.f, 0.f, 1.f }, { m.m[0][3], m.m[1][3], m.m[2][3] } };
++			} else {
++				overlay.layerQuad.space = xr_space_from_ref_space_type(GetUnsafeBaseSystem()->currentSpace);
++				overlay.layerQuad.pose = { { 0.f, 0.f, 0.f, 1.f },
++					{ overlay.overlayTransform[0][3], overlay.overlayTransform[1][3], overlay.overlayTransform[2][3] } };
++			}
+ 
+ 			layerHeaders.push_back((XrCompositionLayerBaseHeader*)&overlay.layerQuad);
+ 		}
 diff --git a/OpenOVR/Reimpl/BaseSystem.cpp b/OpenOVR/Reimpl/BaseSystem.cpp
 index 60b5264..9d8e468 100644
 --- a/OpenOVR/Reimpl/BaseSystem.cpp

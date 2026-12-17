@@ -9,5 +9,6 @@
   </PropertyGroup>
   <ItemGroup>
     <None Include="opencomposite\openvr_api.dll" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="opencomposite\openvr_api32.dll" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 </Project>

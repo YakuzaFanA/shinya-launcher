@@ -9,9 +9,11 @@ const string Runtime32 = @"C:\Program Files\Virtual Desktop Streamer\OpenXR\virt
 var store = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "VdxrLauncher", "games.json");
 
 var ocDll = Path.Combine(AppContext.BaseDirectory, "opencomposite", "openvr_api.dll");
+var ocDll32 = Path.Combine(AppContext.BaseDirectory, "opencomposite", "openvr_api32.dll"); // the same patched source built for 32-bit games
 const string Bak = ".vdxr-bak";
-// Pinned: only this exact OpenComposite build is ever copied into a game, so a swapped file next to the app is refused.
+// Pinned: only these exact OpenComposite builds are ever copied into a game, so a swapped file next to the app is refused.
 const string OcSha256 = "0fa4e8c6b97402b4342a8e9294ef3df9a789553b94d1eac6c7fba033d657e496";
+const string OcSha256x86 = "dad712ce36199f8126ee809ae73fe1b8fc791663a60a41f38a1a1398a3933932";
 
 // Only absolute, local .exe paths are accepted, whether they come from the list file or the command line.
 string CheckExe(string exe)
@@ -69,11 +71,13 @@ List<string> FindVrGames(string root)
     return found;
 }
 
-bool Is64(string dll)
+ushort Machine(string dll) // 0x8664 = 64-bit, 0x14C = 32-bit, 0 = not readable
 {
-    try { using var f = File.OpenRead(dll); using var r = new BinaryReader(f); f.Position = 0x3C; f.Position = r.ReadInt32() + 4; return r.ReadUInt16() == 0x8664; }
-    catch { return false; }
+    try { using var f = File.OpenRead(dll); using var r = new BinaryReader(f); f.Position = 0x3C; f.Position = r.ReadInt32() + 4; return r.ReadUInt16(); }
+    catch { return 0; }
 }
+bool Is64(string dll) => Machine(dll) == 0x8664;
+bool Is32(string dll) => Machine(dll) == 0x14C;
 
 // One swap or restore at a time across every launcher process: two launches of one game must not race on the backup.
 void Locked(Action work)
@@ -83,20 +87,28 @@ void Locked(Action work)
     try { work(); } finally { m.ReleaseMutex(); }
 }
 
-// Swap each 64-bit openvr_api.dll for OpenComposite's, keeping the original beside it. Safe to repeat.
-// shortcut: 64-bit only (only the x64 DLL is bundled), add the x86 one from the README link for 32-bit games.
+// The bundled OpenComposite DLL for one bitness, only if it is exactly the pinned build.
+byte[] OcBytes(string path, string sha)
+{
+    if (!File.Exists(path)) throw new FileNotFoundException("OpenComposite DLL is missing next to the app.", path);
+    var bytes = File.ReadAllBytes(path);
+    if (!Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(bytes)).Equals(sha, StringComparison.OrdinalIgnoreCase))
+        throw new InvalidOperationException("The OpenComposite DLL next to the app is not the expected build, so it was not used.");
+    return bytes;
+}
+
+// Swap each 64-bit or 32-bit openvr_api.dll for OpenComposite's build of the same bitness, keeping the original beside it. Safe to repeat.
 void ApplyOc(string exe) => Locked(() => ApplyOcLocked(exe));
 void ApplyOcLocked(string exe)
 {
     exe = CheckExe(exe);
-    if (!File.Exists(ocDll)) throw new FileNotFoundException("OpenComposite DLL is missing next to the app.", ocDll);
-    var ocBytes = File.ReadAllBytes(ocDll);
-    if (!Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(ocBytes)).Equals(OcSha256, StringComparison.OrdinalIgnoreCase))
-        throw new InvalidOperationException("The OpenComposite DLL next to the app is not the expected build, so it was not used.");
     int n = 0;
-    foreach (var dll in GameDlls(exe).Where(Is64))
+    foreach (var dll in GameDlls(exe))
     {
+        var m = Machine(dll);
+        if (m != 0x8664 && m != 0x14C) continue;
         n++;
+        var ocBytes = m == 0x8664 ? OcBytes(ocDll, OcSha256) : OcBytes(ocDll32, OcSha256x86);
         var cur = File.ReadAllBytes(dll);
         if (cur.AsSpan().SequenceEqual(ocBytes)) continue; // already swapped
         // A game that ships its own OpenComposite, with no backup of ours, is the user's choice: leave it alone.
@@ -116,7 +128,7 @@ void ApplyOcLocked(string exe)
         }
         finally { File.Delete(tmp); } // gone after a good swap; removed if the swap failed
     }
-    if (n == 0) throw new InvalidOperationException("No 64-bit openvr_api.dll found in the game folder. 32-bit OpenVR games are not supported yet.");
+    if (n == 0) throw new InvalidOperationException("No openvr_api.dll found in the game folder.");
 }
 
 void RestoreOc(string exe) => Locked(() => RestoreOcLocked(exe));
@@ -131,14 +143,14 @@ void RestoreOcLocked(string exe)
     }
 }
 
-// A SteamVR-only game: has a 64-bit openvr_api.dll and no OpenXR or Oculus path of its own.
+// A SteamVR-only game: has an openvr_api.dll (64-bit or 32-bit) and no OpenXR or Oculus path of its own.
 // shortcut: judged by file names only, so a game that ships both but defaults to OpenVR is left unswapped.
 string[] otherXr = vrFiles.Except(new[] { "openvr_api.dll", "XRSDKOpenVR.dll" }, StringComparer.OrdinalIgnoreCase).ToArray();
 bool NeedsOc(string exe)
 {
     var dlls = Directory.EnumerateFiles(Path.GetDirectoryName(exe)!, "*.dll", walk).ToList();
     bool Named(string f, params string[] names) => names.Contains(Path.GetFileName(f), StringComparer.OrdinalIgnoreCase);
-    return dlls.Any(f => Named(f, "openvr_api.dll") && Is64(f)) && !dlls.Any(f => Named(f, otherXr));
+    return dlls.Any(f => Named(f, "openvr_api.dll") && (Is64(f) || Is32(f))) && !dlls.Any(f => Named(f, otherXr));
 }
 
 // Put the game's own DLL back once the game has closed, so launching it through SteamVR later runs real OpenVR.

@@ -602,10 +602,11 @@ try {
     }
     Write-CaseResult -Name 'own-opencomposite-left-alone' -Failures $failures.ToArray()
 
-    # 16. A game with only a 32-bit openvr_api.dll is refused and nothing changes
+    # 16. A game with a 32-bit openvr_api.dll gets the 32-bit OpenComposite build (never the 64-bit one), and --restore undoes it exactly
     $failures = New-Object 'System.Collections.Generic.List[string]'
     try {
         $dll32 = 'C:\Windows\SysWOW64\version.dll'
+        $bundled32 = Join-Path $launcherDir 'opencomposite\openvr_api32.dll'
         if (Test-Path -LiteralPath $dll32) {
             $case16Dir = Join-Path $tempRoot 'case16-32bit'
             $null = New-Item -ItemType Directory -Path $case16Dir -Force
@@ -614,15 +615,23 @@ try {
             Copy-Item -LiteralPath $srcExe -Destination $gameExe
             Copy-Item -LiteralPath $dll32 -Destination $dllPath
             $before = Get-FileSha256 $dllPath
-            $res = Invoke-Launcher -ExePath $exeFullPath -CliArgs @('--launch', '--oc', ('"{0}"' -f $gameExe))
-            if ($res.ExitCode -ne 1) { $failures.Add("exited $($res.ExitCode), expected 1") }
-            if ((Get-FileSha256 $dllPath) -ne $before) { $failures.Add('the 32-bit DLL was changed') }
+            $q = '"{0}"' -f $gameExe
+            $needs = Invoke-Launcher -ExePath $exeFullPath -CliArgs @('--needs-oc', $q)
+            if ($needs.StdOut.Trim() -ne 'True') { $failures.Add("--needs-oc said '$($needs.StdOut.Trim())' for a 32-bit OpenVR game, expected True") }
+            $res = Invoke-Launcher -ExePath $exeFullPath -CliArgs @('--launch', '--oc', $q) -WaitAfterSeconds 1
+            if ($res.ExitCode -ne 0) { $failures.Add("exited $($res.ExitCode), expected 0") }
+            if ((Get-FileSha256 $dllPath) -ne (Get-FileSha256 $bundled32)) { $failures.Add('the active DLL is not the bundled 32-bit OpenComposite build') }
+            if ((Get-FileSha256 $dllPath) -eq $bundledOcHash) { $failures.Add('a 32-bit game was given the 64-bit build') }
+            $bak = $dllPath + '.vdxr-bak'
+            if (-not (Test-Path -LiteralPath $bak) -or (Get-FileSha256 $bak) -ne $before) { $failures.Add('backup missing or not the original') }
+            $null = Invoke-Launcher -ExePath $exeFullPath -CliArgs @('--restore', $q)
+            if ((Get-FileSha256 $dllPath) -ne $before) { $failures.Add('the 32-bit DLL was not restored exactly') }
             if (@(Get-ChildItem -LiteralPath $case16Dir -Force | Where-Object { $_.Name -like '*.vdxr-*' }).Count -gt 0) { $failures.Add('files left behind') }
         }
     } catch {
         $failures.Add($_.Exception.Message)
     }
-    Write-CaseResult -Name 'refuses-32bit-only-game' -Failures $failures.ToArray()
+    Write-CaseResult -Name 'swaps-32bit-game-with-32bit-build-and-restores' -Failures $failures.ToArray()
 
     # 17. Two launches of one game at the same moment never lose the original DLL
     $failures = New-Object 'System.Collections.Generic.List[string]'

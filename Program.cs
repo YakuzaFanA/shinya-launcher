@@ -153,6 +153,17 @@ bool NeedsOc(string exe)
     return dlls.Any(f => Named(f, "openvr_api.dll") && (Is64(f) || Is32(f))) && !dlls.Any(f => Named(f, otherXr));
 }
 
+// Is this runtime file the one Windows currently uses for OpenXR (64-bit or 32-bit view of the registry)?
+bool ActiveRuntimeIs(string runtimeJson, bool x64)
+{
+    try
+    {
+        using var key = Microsoft.Win32.RegistryKey.OpenBaseKey(Microsoft.Win32.RegistryHive.LocalMachine, x64 ? Microsoft.Win32.RegistryView.Registry64 : Microsoft.Win32.RegistryView.Registry32).OpenSubKey(@"SOFTWARE\Khronos\OpenXR\1");
+        return string.Equals(key?.GetValue("ActiveRuntime") as string, runtimeJson, StringComparison.OrdinalIgnoreCase);
+    }
+    catch { return false; }
+}
+
 // Put the game's own DLL back once the game has closed, so launching it through SteamVR later runs real OpenVR.
 // Steam games often hand off to Steam and come back as a new process, and the exe may only be a stub, so wait until
 // nothing from the game folder has been running for a while. Then, if the DLL is still locked, keep retrying.
@@ -166,9 +177,10 @@ bool GameRunning(string dir)
     }
     return false;
 }
-void RestoreWhenDone(string exe, Process p)
+void RestoreWhenDone(string exe, Process? p) // p is null when Steam started the game: wait for it to appear (up to 90 s) instead
 {
-    p.WaitForExit();
+    if (p != null) p.WaitForExit();
+    else for (var end = DateTime.Now.AddSeconds(90); DateTime.Now < end && !GameRunning(Path.GetDirectoryName(exe)!); Thread.Sleep(1000)) { }
     var dir = Path.GetDirectoryName(exe)!;
     for (var lastSeen = DateTime.Now; DateTime.Now - lastSeen < TimeSpan.FromSeconds(30); Thread.Sleep(2000))
         if (GameRunning(dir)) lastSeen = DateTime.Now;
@@ -300,10 +312,21 @@ void Launch(string exe, string args = "", bool forceOc = false, bool wait = fals
     var psi = new ProcessStartInfo(exe, args) { UseShellExecute = false, WorkingDirectory = Path.GetDirectoryName(exe)! };
     psi.Environment["XR_RUNTIME_JSON"] = runtime;
     SetSteamIds(psi, exe);
-    Process? p;
-    try { p = Process.Start(psi); }
+    Process? p = null;
+    bool viaSteam = false;
+    try
+    {
+        // A Steam game started by hand can fail early (some mods only work when Steam starts them). Let Steam start it, with its own
+        // launch options, but only when Virtual Desktop is already this bitness's active OpenXR runtime, since Steam cannot be given XR_RUNTIME_JSON.
+        if (swapped && args == "" && SteamId(exe) is string sid && ActiveRuntimeIs(runtime, Is64(exe)))
+        {
+            Process.Start(new ProcessStartInfo("steam://rungameid/" + sid) { UseShellExecute = true })?.Dispose();
+            viaSteam = true;
+        }
+        else p = Process.Start(psi);
+    }
     catch { if (swapped) RestoreOc(exe); throw; } // the game never started, so leave its folder as it was
-    if (!swapped || p == null) return;
+    if (!swapped || (p == null && !viaSteam)) return;
     if (wait) RestoreWhenDone(exe, p); // command line: stay until the game is closed and restored
     else new Thread(() => RestoreWhenDone(exe, p)) { IsBackground = true }.Start();
 }

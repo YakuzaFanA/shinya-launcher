@@ -270,7 +270,9 @@ void Launch(string exe, string args = "", bool forceOc = false, bool wait = fals
             Process.Start(new ProcessStartInfo("steam://rungameid/" + steamId) { UseShellExecute = true })?.Dispose(); // Steam starts it with the game's own launch options; the watcher below finds the process by its folder
         else
         {
-            var opsi = new ProcessStartInfo(exe, args) { UseShellExecute = false, WorkingDirectory = gameDir }; // no XR_RUNTIME_JSON: the game uses Virtual Desktop's Oculus runtime
+            var opsi = new ProcessStartInfo(exe, args) { UseShellExecute = false, WorkingDirectory = gameDir };
+            // A pure Oculus game ignores this; one whose Oculus plugin speaks OpenXR (Unity) must not pick some other OpenXR runtime.
+            if (File.Exists(Runtime)) opsi.Environment["XR_RUNTIME_JSON"] = Runtime;
             SetSteamIds(opsi, exe);
             Process.Start(opsi)?.Dispose();
         }
@@ -336,7 +338,8 @@ ApplicationConfiguration.Initialize();
 Color Ink = ColorTranslator.FromHtml("#080D1F"), Night = ColorTranslator.FromHtml("#0F1730"), Dusk = ColorTranslator.FromHtml("#18224A"),
       Bone = ColorTranslator.FromHtml("#E8E4DA"), Ember = ColorTranslator.FromHtml("#E8765C"), Soot = ColorTranslator.FromHtml("#1A0E0B");
 var form = new Form { Text = "VDXR Launcher", Width = 560, Height = 380, StartPosition = FormStartPosition.CenterScreen,
-    BackColor = Ink, ForeColor = Bone, Font = new Font("Segoe UI", 10.5f), Padding = new Padding(8) };
+    BackColor = Ink, ForeColor = Bone, Font = new Font("Segoe UI", 10.5f), Padding = new Padding(8),
+    Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath) }; // the icon built into the exe
 var list = new ListBox { Dock = DockStyle.Fill, DataSource = games, BackColor = Night, ForeColor = Bone, BorderStyle = BorderStyle.None, ItemHeight = 28 };
 var bar = new FlowLayoutPanel { Dock = DockStyle.Bottom, Height = 46, Padding = new Padding(0, 8, 0, 0) };
 var mist = ColorTranslator.FromHtml("#9AA3B5");

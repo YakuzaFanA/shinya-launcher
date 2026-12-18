@@ -22,4 +22,4 @@ SOFTWARE.
 
 This license covers the launcher and its scripts. It does not cover
 opencomposite.patch, which is a modification of OpenComposite and is licensed
-under the GNU GPL v3 (see the header of that file).
+under the GNU GPL v3 (see the header of that file and LICENSE-GPL-3.0.txt).

@@ -37,6 +37,7 @@ See [BUILD.md](BUILD.md). Tests: `powershell -File tools\test.ps1 -Exe .\out\Vdx
 ## Credits and licenses
 
 - The launcher is MIT-licensed (see `LICENSE`).
+- The full GPLv3 text is in `LICENSE-GPL-3.0.txt`.
 - OpenComposite is GPLv3. `opencomposite.patch` is a modification of it and is GPLv3 too. No built OpenComposite DLL is included: you build your own (see BUILD.md). If you pass on a built DLL, you must also offer its source and this patch.
 - App icon: Phosphor Icons "virtual-reality" (MIT), see `assets/LICENSE-phosphor.txt`.
 - Not affiliated with Virtual Desktop, Valve or Meta.

@@ -5,3 +5,11 @@ out/
 opencomposite/
 out-new/
 out-old/
+
+# compatibility test results hold local paths and logs
+tools/compat-results/
+
+# untrusted games downloaded for compatibility testing: never commit
+test-games/
+*.zip
+*.part

@@ -43,7 +43,15 @@ void WriteAtomic(string path, string text) { File.WriteAllText(path + ".tmp", te
 // Never follow junctions or symlinks: a link planted in a game folder must not redirect the DLL swap (or a scan) elsewhere.
 var walk = new EnumerationOptions { RecurseSubdirectories = true, MaxRecursionDepth = 6, IgnoreInaccessible = true, AttributesToSkip = FileAttributes.ReparsePoint };
 
-IEnumerable<string> GameDlls(string exe) => Directory.EnumerateFiles(Path.GetDirectoryName(exe)!, "openvr_api.dll", walk);
+// The game's own folder. For a Steam game that is its steamapps\common\<name> folder, even when the exe sits deeper (hub games like The Lab
+// start mini-games from sibling folders, Unreal keeps its exe in Binaries\Win64). Anything else is the exe's folder, as before.
+string GameDir(string exe)
+{
+    var m = Regex.Match(exe, @"^(?<root>.*\\steamapps\\common\\[^\\]+)\\", RegexOptions.IgnoreCase);
+    return m.Success ? m.Groups["root"].Value : Path.GetDirectoryName(exe)!;
+}
+
+IEnumerable<string> GameDlls(string exe) => Directory.EnumerateFiles(GameDir(exe), "openvr_api.dll", walk);
 
 // Files that give away a VR game. shortcut: name-based, so a renamed or exotic runtime is missed; add names here as needed.
 string[] vrFiles = { "openvr_api.dll", "openxr_loader.dll", "OculusXRPlugin.dll", "XRSDKOpenVR.dll", "UnityOpenXR.dll" };
@@ -135,7 +143,7 @@ void RestoreOc(string exe) => Locked(() => RestoreOcLocked(exe));
 void RestoreOcLocked(string exe)
 {
     exe = CheckExe(exe);
-    if (!Directory.Exists(Path.GetDirectoryName(exe))) return; // the game was uninstalled, nothing to undo
+    if (!Directory.Exists(GameDir(exe))) return; // the game was uninstalled, nothing to undo
     foreach (var dll in GameDlls(exe).Where(d => File.Exists(d + Bak)).ToList())
     {
         // Only undo our own swap. If the game updated the DLL since, the backup is stale: drop it and keep the new DLL.
@@ -148,7 +156,7 @@ void RestoreOcLocked(string exe)
 string[] otherXr = vrFiles.Except(new[] { "openvr_api.dll", "XRSDKOpenVR.dll" }, StringComparer.OrdinalIgnoreCase).ToArray();
 bool NeedsOc(string exe)
 {
-    var dlls = Directory.EnumerateFiles(Path.GetDirectoryName(exe)!, "*.dll", walk).ToList();
+    var dlls = Directory.EnumerateFiles(GameDir(exe), "*.dll", walk).ToList();
     bool Named(string f, params string[] names) => names.Contains(Path.GetFileName(f), StringComparer.OrdinalIgnoreCase);
     return dlls.Any(f => Named(f, "openvr_api.dll") && (Is64(f) || Is32(f))) && !dlls.Any(f => Named(f, otherXr));
 }
@@ -180,8 +188,8 @@ bool GameRunning(string dir)
 void RestoreWhenDone(string exe, Process? p) // p is null when Steam started the game: wait for it to appear (up to 90 s) instead
 {
     if (p != null) p.WaitForExit();
-    else for (var end = DateTime.Now.AddSeconds(90); DateTime.Now < end && !GameRunning(Path.GetDirectoryName(exe)!); Thread.Sleep(1000)) { }
-    var dir = Path.GetDirectoryName(exe)!;
+    else for (var end = DateTime.Now.AddSeconds(90); DateTime.Now < end && !GameRunning(GameDir(exe)); Thread.Sleep(1000)) { }
+    var dir = GameDir(exe);
     for (var lastSeen = DateTime.Now; DateTime.Now - lastSeen < TimeSpan.FromSeconds(30); Thread.Sleep(2000))
         if (GameRunning(dir)) lastSeen = DateTime.Now;
     for (int i = 0; i < 60; i++)
@@ -217,10 +225,17 @@ bool VdInjectorOk()
 // A game that ships its own 64-bit Oculus plugin accepts Virtual Desktop's Oculus runtime. Online games and a missing or unsigned injector fall back to the normal launch.
 // Unreal keeps the plugin 7 folders down (Engine\Binaries\ThirdParty\Oculus\OVRPlugin\OVRPlugin\Win64), deeper than the usual scan.
 var deepWalk = new EnumerationOptions { RecurseSubdirectories = true, MaxRecursionDepth = 9, IgnoreInaccessible = true, AttributesToSkip = FileAttributes.ReparsePoint };
+// A Unity game names the XR plugin that starts first in boot.config. One that starts OpenVR is an OpenVR game, whatever else it ships:
+// many keep an unused OVRPlugin.dll from Oculus's integration package, and must not be sent to the Oculus runtime.
+bool StartsOpenVr(string dir) => Directory.EnumerateFiles(dir, "boot.config", walk).Any(f =>
+{
+    try { return new FileInfo(f).Length < 65536 && File.ReadAllText(f).Contains("xrsdk-pre-init-library=XRSDKOpenVR", StringComparison.OrdinalIgnoreCase); }
+    catch { return false; }
+});
 bool OculusNative(string exe)
 {
-    var dir = Path.GetDirectoryName(exe)!;
-    return Is64(exe) && Directory.EnumerateFiles(dir, "OVRPlugin.dll", deepWalk).Any(Is64) && !HasAntiCheat(dir) && VdInjectorOk();
+    var dir = GameDir(exe);
+    return Is64(exe) && Directory.EnumerateFiles(dir, "OVRPlugin.dll", deepWalk).Any(Is64) && !StartsOpenVr(dir) && !HasAntiCheat(dir) && VdInjectorOk();
 }
 
 // Steam sets SteamAppId and SteamGameId for the games it starts, and some games will not start properly without them.
@@ -288,7 +303,7 @@ void Launch(string exe, string args = "", bool forceOc = false, bool wait = fals
     if (!File.Exists(exe)) throw new FileNotFoundException("The game's exe was not found.", exe);
     if (!forceOc && OculusNative(exe))
     {
-        var gameDir = Path.GetDirectoryName(exe)!;
+        var gameDir = GameDir(exe);
         RestoreOc(exe); // an earlier OpenComposite swap would still be in the game folder
         if (args == "" && SteamId(exe) is string steamId)
             Process.Start(new ProcessStartInfo("steam://rungameid/" + steamId) { UseShellExecute = true })?.Dispose(); // Steam starts it with the game's own launch options; the watcher below finds the process by its folder
@@ -307,7 +322,7 @@ void Launch(string exe, string args = "", bool forceOc = false, bool wait = fals
     var runtime = Is64(exe) ? Runtime : Runtime32;
     if (!File.Exists(runtime)) throw new FileNotFoundException("VDXR was not found. Install Virtual Desktop Streamer and try again.", runtime);
     bool swapped = forceOc || NeedsOc(exe);
-    if (swapped && GameRunning(Path.GetDirectoryName(exe)!)) throw new InvalidOperationException("The game is already running. Close it, then launch it again.");
+    if (swapped && GameRunning(GameDir(exe))) throw new InvalidOperationException("The game is already running. Close it, then launch it again.");
     if (swapped) ApplyOc(exe); else RestoreOc(exe);
     var psi = new ProcessStartInfo(exe, args) { UseShellExecute = false, WorkingDirectory = Path.GetDirectoryName(exe)! };
     psi.Environment["XR_RUNTIME_JSON"] = runtime;

@@ -733,6 +733,102 @@ try {
         $failures.Add($_.Exception.Message)
     }
     Write-CaseResult -Name 'plugin-game-gets-the-injector-and-anticheat-game-does-not' -Failures $failures.ToArray()
+
+    # 20. The compatibility harness skips an anti-cheat game without touching its folder, and a dry run only reads (architecture, route)
+    $failures = New-Object 'System.Collections.Generic.List[string]'
+    try {
+        $harness = Join-Path $PSScriptRoot 'compat-test.ps1'
+        $resDir = Join-Path $tempRoot 'case20-results'
+        $acDir = Join-Path $tempRoot 'case20-anticheat'
+        $okDir = Join-Path $tempRoot 'case20-plain'
+        $null = New-Item -ItemType Directory -Path (Join-Path $acDir 'EasyAntiCheat') -Force
+        $null = New-Item -ItemType Directory -Path $okDir -Force
+        foreach ($d in @($acDir, $okDir)) {
+            Copy-Item -LiteralPath $srcExe -Destination (Join-Path $d 'G.exe')
+            Copy-Item -LiteralPath $srcVersionDll -Destination (Join-Path $d 'openvr_api.dll')
+        }
+        $snap = { param($dir) (Get-ChildItem -LiteralPath $dir -Recurse -Force | ForEach-Object { '{0}|{1}|{2}' -f $_.FullName, $(if ($_.PSIsContainer) { 0 } else { $_.Length }), $_.LastWriteTimeUtc.Ticks }) -join "`n" }
+        $acBefore = & $snap $acDir
+        $okBefore = & $snap $okDir
+        $out = powershell -NoProfile -ExecutionPolicy Bypass -File $harness -Exe (Join-Path $acDir 'G.exe') -Label 'AC' -ResultsDir $resDir -Launcher $exeFullPath | Out-String
+        if ($out -notmatch 'SKIPPED') { $failures.Add("anti-cheat game was not skipped: $out") }
+        if ((& $snap $acDir) -ne $acBefore) { $failures.Add('the anti-cheat game folder was changed') }
+        $acRec = Get-ChildItem -LiteralPath $resDir -Filter '*-AC-*.json' | Select-Object -First 1
+        if (-not $acRec -or (Get-Content -LiteralPath $acRec.FullName -Raw | ConvertFrom-Json).status -ne 'skipped-anticheat') { $failures.Add('no skipped-anticheat record written') }
+        $null = powershell -NoProfile -ExecutionPolicy Bypass -File $harness -Exe (Join-Path $okDir 'G.exe') -Label 'Plain' -DryRun -ResultsDir $resDir -Launcher $exeFullPath | Out-String
+        $okRec = Get-ChildItem -LiteralPath $resDir -Filter '*-Plain-*.json' | Select-Object -First 1
+        $j = if ($okRec) { Get-Content -LiteralPath $okRec.FullName -Raw | ConvertFrom-Json }
+        if (-not $j) { $failures.Add('no dry-run record written') }
+        elseif ($j.arch -ne 64 -or $j.route -ne 'opencomposite' -or $j.status -ne 'dry-run') { $failures.Add("dry run said arch=$($j.arch) route=$($j.route) status=$($j.status), expected 64 / opencomposite / dry-run") }
+        if ((& $snap $okDir) -ne $okBefore) { $failures.Add('a dry run changed the game folder') }
+    } catch {
+        $failures.Add($_.Exception.Message)
+    }
+    Write-CaseResult -Name 'compat-harness-skips-anticheat-untouched-and-dry-run-only-reads' -Failures $failures.ToArray()
+
+    # 21. A Steam game's whole folder counts, not just the exe's folder (hub games start mini-games from sibling folders); a game outside Steam does not change
+    $failures = New-Object 'System.Collections.Generic.List[string]'
+    try {
+        $dll64 = $srcVersionDll
+        $steamGame = Join-Path $tempRoot 'steamapps\common\FakeHub'
+        $plainGame = Join-Path $tempRoot 'plain\FakeHub'
+        foreach ($root in @($steamGame, $plainGame)) {
+            $null = New-Item -ItemType Directory -Path (Join-Path $root 'Hub\bin') -Force
+            $null = New-Item -ItemType Directory -Path (Join-Path $root 'MiniGame\win64') -Force
+            Copy-Item -LiteralPath $srcExe -Destination (Join-Path $root 'Hub\bin\G.exe')
+            Copy-Item -LiteralPath $dll64 -Destination (Join-Path $root 'MiniGame\win64\openvr_api.dll')
+        }
+        $sExe = Join-Path $steamGame 'Hub\bin\G.exe'; $sDll = Join-Path $steamGame 'MiniGame\win64\openvr_api.dll'
+        $pExe = Join-Path $plainGame 'Hub\bin\G.exe'; $pDll = Join-Path $plainGame 'MiniGame\win64\openvr_api.dll'
+        $orig = Get-FileSha256 $sDll
+        $needs = Invoke-Launcher -ExePath $exeFullPath -CliArgs @('--needs-oc', ('"{0}"' -f $sExe))
+        if ($needs.StdOut.Trim() -ne 'True') { $failures.Add("Steam game: --needs-oc said '$($needs.StdOut.Trim())' for a DLL in a sibling folder, expected True") }
+        $null = Invoke-Launcher -ExePath $exeFullPath -CliArgs @('--launch', '--oc', ('"{0}"' -f $sExe)) -WaitAfterSeconds 1
+        if ((Get-FileSha256 $sDll) -ne $bundledOcHash) { $failures.Add('Steam game: the sibling folder DLL was not swapped') }
+        if (-not (Test-Path -LiteralPath ($sDll + '.vdxr-bak'))) { $failures.Add('Steam game: no backup beside the swapped DLL') }
+        $null = Invoke-Launcher -ExePath $exeFullPath -CliArgs @('--restore', ('"{0}"' -f $sExe))
+        if ((Get-FileSha256 $sDll) -ne $orig) { $failures.Add('Steam game: the sibling folder DLL was not restored exactly') }
+        if (@(Get-ChildItem -LiteralPath $steamGame -Recurse -Force | Where-Object { $_.Name -like '*.vdxr-*' }).Count -gt 0) { $failures.Add('Steam game: files left behind') }
+        # Outside Steam the scope is still only the exe's folder: a DLL elsewhere is not touched.
+        $pBefore = Get-FileSha256 $pDll
+        $needsP = Invoke-Launcher -ExePath $exeFullPath -CliArgs @('--needs-oc', ('"{0}"' -f $pExe))
+        if ($needsP.StdOut.Trim() -ne 'False') { $failures.Add("plain folder: --needs-oc said '$($needsP.StdOut.Trim())', expected False") }
+        $resP = Invoke-Launcher -ExePath $exeFullPath -CliArgs @('--launch', '--oc', ('"{0}"' -f $pExe))
+        if ($resP.ExitCode -eq 0) { $failures.Add('plain folder: launch with nothing to swap in the exe folder did not refuse') }
+        if ((Get-FileSha256 $pDll) -ne $pBefore) { $failures.Add('plain folder: a DLL outside the exe folder was changed') }
+    } catch {
+        $failures.Add($_.Exception.Message)
+    }
+    Write-CaseResult -Name 'steam-game-scope-is-its-whole-folder-other-games-unchanged' -Failures $failures.ToArray()
+
+    # 22. A Unity game whose boot.config starts the OpenVR plugin is an OpenVR game even if it ships a leftover OVRPlugin.dll: OpenComposite route, never the Oculus one
+    $failures = New-Object 'System.Collections.Generic.List[string]'
+    try {
+        foreach ($openVrBoot in @($true, $false)) {
+            $dir = Join-Path $tempRoot ("case22-{0}" -f $(if ($openVrBoot) { 'openvr-boot' } else { 'no-boot-line' }))
+            $data = Join-Path $dir 'Game_Data'
+            $null = New-Item -ItemType Directory -Path (Join-Path $data 'Plugins\x86_64') -Force
+            Copy-Item -LiteralPath $srcExe -Destination (Join-Path $dir 'Game.exe')
+            Copy-Item -LiteralPath $srcVersionDll -Destination (Join-Path $data 'Plugins\x86_64\OVRPlugin.dll')
+            Copy-Item -LiteralPath $srcVersionDll -Destination (Join-Path $data 'Plugins\x86_64\openvr_api.dll')
+            $boot = "gfx-enable-gfx-jobs=1`r`nwait-for-native-debugger=0`r`n"
+            if ($openVrBoot) { $boot += "xrsdk-pre-init-library=XRSDKOpenVR`r`n" }
+            [System.IO.File]::WriteAllText((Join-Path $data 'boot.config'), $boot)
+            $q = '"{0}"' -f (Join-Path $dir 'Game.exe')
+            $native = (Invoke-Launcher -ExePath $exeFullPath -CliArgs @('--oculus-native', $q)).StdOut.Trim()
+            $needs = (Invoke-Launcher -ExePath $exeFullPath -CliArgs @('--needs-oc', $q)).StdOut.Trim()
+            if ($openVrBoot) {
+                if ($native -ne 'False') { $failures.Add("OpenVR boot.config: --oculus-native said '$native', expected False") }
+                if ($needs -ne 'True') { $failures.Add("OpenVR boot.config: --needs-oc said '$needs', expected True") }
+            } elseif ($vdInstalled -and $native -ne 'True') {
+                # control: without the boot line the same files are a plain Oculus plugin game, so the fix must not touch them
+                $failures.Add("no boot line: --oculus-native said '$native', expected True")
+            }
+        }
+    } catch {
+        $failures.Add($_.Exception.Message)
+    }
+    Write-CaseResult -Name 'openvr-configured-unity-game-is-not-sent-to-the-oculus-route' -Failures $failures.ToArray()
 } finally {
     foreach ($junction in $createdJunctions) {
         if (Test-Path -LiteralPath $junction) {

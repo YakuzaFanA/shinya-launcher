@@ -6,6 +6,8 @@
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <ApplicationIcon>assets\app.ico</ApplicationIcon>
+    <!-- downloaded test games must never be compiled or bundled into the launcher -->
+    <DefaultItemExcludes>$(DefaultItemExcludes);test-games\**</DefaultItemExcludes>
   </PropertyGroup>
   <ItemGroup>
     <None Include="opencomposite\openvr_api.dll" CopyToOutputDirectory="PreserveNewest" />

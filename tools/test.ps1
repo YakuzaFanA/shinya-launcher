@@ -708,12 +708,17 @@ try {
                 Copy-Item -LiteralPath (Join-Path $sysDir 'ping.exe') -Destination $gameExe     # stays alive for a few seconds
                 Copy-Item -LiteralPath $srcVersionDll -Destination (Join-Path $dir "$plugin\OVRPlugin.dll")
                 Copy-Item -LiteralPath $srcVersionDll -Destination $dllPath
-                # a plain Oculus game also has openvr_api.dll; an OpenXR loader beside it keeps the anti-cheat case from needing a swap
                 if ($withAntiCheat) {
                     $null = New-Item -ItemType Directory -Path (Join-Path $dir 'EasyAntiCheat') -Force
                     Copy-Item -LiteralPath $srcWininetDll -Destination (Join-Path $dir 'openxr_loader.dll')
                 }
                 $q = '"{0}"' -f $gameExe
+                if ($withAntiCheat) {
+                    $r = Invoke-Launcher -ExePath $exeFullPath -CliArgs @('--launch', '--wait', $q)
+                    if ($r.ExitCode -ne 1 -or $r.StdErr -notmatch 'anti-cheat') { $failures.Add('protected launch was not refused') }
+                    if ((Get-FileSha256 $dllPath) -ne $origDllHash -or (Test-Path ($dllPath + '.vdxr-bak'))) { $failures.Add('protected files changed') }
+                    continue
+                }
                 $launcher = Start-Process -FilePath $exeFullPath -ArgumentList @('--launch', '--wait', $q, '-n', '8', '127.0.0.1') -PassThru -WindowStyle Hidden
                 Start-Sleep -Seconds 4
                 $game = Get-Process -Name 'G' -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $gameExe } | Select-Object -First 1
@@ -733,6 +738,22 @@ try {
         $failures.Add($_.Exception.Message)
     }
     Write-CaseResult -Name 'plugin-game-gets-the-injector-and-anticheat-game-does-not' -Failures $failures.ToArray()
+
+    # Independent of Virtual Desktop availability. Even a forced swap must refuse.
+    $failures = New-Object 'System.Collections.Generic.List[string]'
+    $dir = Join-Path $tempRoot 'protected-openvr'
+    $null = New-Item -ItemType Directory -Path (Join-Path $dir 'a\b\c\d\e\f\g\EasyAntiCheat') -Force
+    $gameExe = Join-Path $dir 'G.exe'
+    $dllPath = Join-Path $dir 'openvr_api.dll'
+    Copy-Item -LiteralPath $srcExe -Destination $gameExe
+    Copy-Item -LiteralPath $srcVersionDll -Destination $dllPath
+    foreach ($flags in @('--plan','--launch','--launch --auto','--launch --oc','--launch --auto --oc')) {
+        $cli = @($flags.Split(' ')) + @('"{0}"' -f $gameExe)
+        $r = Invoke-Launcher -ExePath $exeFullPath -CliArgs $cli
+        if ($r.ExitCode -ne 1 -or $r.StdErr -notmatch 'anti-cheat') { $failures.Add("not blocked: $flags") }
+        if ((Get-FileSha256 $dllPath) -ne $origDllHash -or (Test-Path ($dllPath + '.vdxr-bak'))) { $failures.Add("files changed: $flags") }
+    }
+    Write-CaseResult -Name 'protected-openvr-all-launch-paths' -Failures $failures.ToArray()
 
     # 20. The compatibility harness skips an anti-cheat game without touching its folder, and a dry run only reads (architecture, route)
     $failures = New-Object 'System.Collections.Generic.List[string]'
@@ -892,6 +913,35 @@ try {
     }
     Write-CaseResult -Name 'auto-launch-retries-the-next-route-and-restores-when-a-game-closes-at-once' -Failures $failures.ToArray()
 
+    # Restore must wait for a short-lived process, even when anti-cheat appeared after the swap.
+    $failures = New-Object 'System.Collections.Generic.List[string]'
+    $holder = $null
+    try {
+        $dir = Join-Path $tempRoot 'restore-grace'
+        $null = New-Item -ItemType Directory -Path $dir
+        $gameExe = Join-Path $dir 'G.exe'
+        $dllPath = Join-Path $dir 'openvr_api.dll'
+        Copy-Item -LiteralPath $srcExe -Destination $gameExe
+        Copy-Item -LiteralPath $srcVersionDll -Destination $dllPath
+        $q = '"{0}"' -f $gameExe
+        $swap = Invoke-Launcher -ExePath $exeFullPath -CliArgs @('--launch','--oc',$q)
+        if ($swap.ExitCode -ne 0 -or (Get-FileSha256 $dllPath) -ne $bundledOcHash) { throw 'fixture did not swap' }
+        $null = New-Item -ItemType Directory -Path (Join-Path $dir 'EasyAntiCheat')
+        $stub = Join-Path $dir 'Stub.exe'
+        Copy-Item -LiteralPath (Join-Path $sysDir 'cmd.exe') -Destination $stub
+        $holder = Start-Process -FilePath $stub -ArgumentList '/d /c powershell.exe -NoProfile -Command Start-Sleep -Seconds 2' -WindowStyle Hidden -PassThru
+        Start-Sleep -Milliseconds 250
+        if ($holder.HasExited) { throw 'stub exited too early' }
+        $r = Invoke-Launcher -ExePath $exeFullPath -CliArgs @('--restore',$q)
+        if ($r.ExitCode -ne 0 -or -not $holder.HasExited) { $failures.Add("restore did not wait for exit: $($r.StdErr)") }
+        if ((Get-FileSha256 $dllPath) -ne $origDllHash -or (Test-Path ($dllPath + '.vdxr-bak'))) { $failures.Add('original not restored') }
+    } catch {
+        $failures.Add($_.Exception.Message)
+    } finally {
+        if ($holder) { $null = $holder.WaitForExit(10000) }
+    }
+    Write-CaseResult -Name 'restore-waits-for-stub-even-after-new-anticheat-marker' -Failures $failures.ToArray()
+
     # 25. Recovery journal: a swap writes one, a tampered backup is never put back, a normal restore removes it
     $failures = New-Object 'System.Collections.Generic.List[string]'
     try {
@@ -914,6 +964,12 @@ try {
         if (-not (Test-Path -LiteralPath $bakPath)) { $failures.Add('tampered backup was deleted instead of kept for review') }
         if (@(& $mine).Count -ne 1) { $failures.Add('journal was dropped although the restore failed') }
 
+        # The failed recovery must reach the caller instead of becoming a generic launch error.
+        $r = Invoke-Launcher -ExePath $exeFullPath -CliArgs @('--launch', '--auto', '--oc', $q)
+        if ($r.ExitCode -ne 1 -or $r.StdErr -notmatch 'saved copy' -or $r.StdErr -match 'Trying ') {
+            $failures.Add("recovery failure was swallowed: $($r.StdErr)")
+        }
+
         # a clean swap and restore on a second game removes its journal
         $dir2 = Join-Path $tempRoot 'case25-journal-clean'
         $null = New-Item -ItemType Directory -Path $dir2 -Force
@@ -925,6 +981,15 @@ try {
         if ($r2.ExitCode -ne 0 -or (Get-FileSha256 $d2) -ne $orig2) { $failures.Add('clean restore failed') }
         $left = @(Get-ChildItem -LiteralPath $stateDir -Filter '*.pending' -ErrorAction SilentlyContinue | Where-Object { (Get-Content -LiteralPath $_.FullName -Raw) -like "*case25-journal-clean*" })
         if ($left.Count -ne 0) { $failures.Add('journal left behind after a clean restore') }
+        # A removed DLL is not a live replacement. Its absence must not strand the journal.
+        $again = Invoke-Launcher -ExePath $exeFullPath -CliArgs @('--launch', '--oc', ('"{0}"' -f $g2))
+        $removed = Join-Path $dir2 'openvr_api.dll'
+        if ($again.ExitCode -ne 0 -or (Get-FileSha256 $removed) -ne $bundledOcHash) { throw 'missing-DLL fixture failed' }
+        Remove-Item -LiteralPath $removed
+        $restore = Invoke-Launcher -ExePath $exeFullPath -CliArgs @('--restore', ('"{0}"' -f $g2))
+        if ($restore.ExitCode -ne 0 -or @(& $mine | Where-Object { (Get-Content -LiteralPath $_.FullName -Raw) -like "*case25-journal-clean*" }).Count) {
+            $failures.Add('removed DLL stranded its journal')
+        }
         & $mine | Remove-Item -Force -ErrorAction SilentlyContinue   # test's own leftover
     } catch {
         $failures.Add($_.Exception.Message)

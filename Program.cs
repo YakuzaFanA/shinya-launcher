@@ -121,6 +121,7 @@ void ApplyOc(string exe) => Locked(() => ApplyOcLocked(exe));
 void ApplyOcLocked(string exe)
 {
     exe = CheckExe(exe);
+    RequireSafeFolder(exe);
     var todo = new List<(string Dll, byte[] Cur, byte[] Oc)>();
     int n = 0;
     foreach (var dll in GameDlls(exe))
@@ -138,6 +139,20 @@ void ApplyOcLocked(string exe)
     if (n == 0) throw new InvalidOperationException("No openvr_api.dll found in the game folder.");
     // Write down what every original looks like before anything changes, so a restore can prove it put back the right file.
     var journal = ReadJournal(exe) ?? new Journal(exe, new());
+    // An update may remove a DLL. Only validate paths still present in this game.
+    if (journal.Changes.Count > 0)
+    {
+        var present = GameDlls(exe).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        journal.Changes.RemoveAll(c => !present.Contains(c.Path));
+    }
+    foreach (var change in journal.Changes)
+    {
+        var current = Digest(File.ReadAllBytes(change.Path));
+        if (current == change.Original) continue;
+        if (current != change.Replacement ||
+            !File.Exists(change.Path + Bak) || Digest(File.ReadAllBytes(change.Path + Bak)) != change.Original)
+            throw new IOException("Recovery required. Check the saved copy for " + change.Path);
+    }
     foreach (var t in todo.Where(t => !IsOc(t.Cur) && !journal.Changes.Any(c => c.Path == t.Dll)))
         journal.Changes.Add(new(t.Dll, Digest(t.Cur), Digest(t.Oc)));
     if (journal.Changes.Count > 0) { Directory.CreateDirectory(Path.GetDirectoryName(Pending(exe))!); WriteAtomic(Pending(exe), JsonSerializer.Serialize(journal)); }
@@ -160,12 +175,26 @@ void ApplyOcLocked(string exe)
     }
 }
 
-void RestoreOc(string exe) => Locked(() => RestoreOcLocked(exe));
+void RestoreOc(string exe)
+{
+    exe = CheckExe(exe);
+    var dir = GameDir(exe);
+    // Steam stubs can still be exiting. Do not hold the global swap lock while waiting.
+    var elapsed = Stopwatch.StartNew();
+    while (Directory.Exists(dir) && GameRunning(dir))
+    {
+        if (elapsed.Elapsed >= TimeSpan.FromSeconds(5))
+            throw new IOException("Game still running. Recovery deferred: " + exe);
+        Thread.Sleep(200);
+    }
+    Locked(() => RestoreOcLocked(exe));
+}
 void RestoreOcLocked(string exe)
 {
     exe = CheckExe(exe);
     if (!Directory.Exists(GameDir(exe))) { File.Delete(Pending(exe)); return; } // the game was uninstalled, nothing to undo
     var journal = ReadJournal(exe);
+    if (GameRunning(GameDir(exe))) throw new IOException("Game still running. Recovery deferred: " + exe);
     foreach (var dll in GameDlls(exe).Where(d => File.Exists(d + Bak)).ToList())
     {
         // Only undo our own swap. If the game updated the DLL since, the backup is stale: drop it and keep the new DLL.
@@ -229,7 +258,13 @@ void RestoreWhenDone(string exe, Process? p) // p is null when Steam started the
     for (int i = 0; i < 60; i++)
     {
         try { RestoreOc(exe); return; }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { Thread.Sleep(5000); } // Windows says "access denied" for a DLL still in use
+        catch (Exception e) when (i < 59 && (e is IOException or UnauthorizedAccessException)) { Thread.Sleep(5000); }
+        catch (Exception e)
+        {
+            if (args.Length == 0) MessageBox.Show(e.Message, "Recovery pending");
+            else { Console.Error.WriteLine(e.Message); Environment.ExitCode = 1; }
+            return;
+        }
     }
 }
 
@@ -241,7 +276,17 @@ const string VdInjector = @"C:\Program Files\Virtual Desktop Streamer\VirtualDes
 // Online games are never touched: loading a DLL into a game with anti-cheat can get the player banned.
 // shortcut: name-based and only the game's own folder, so an anti-cheat that is named differently or sits above it is missed.
 var antiCheat = new Regex(@"^(EasyAntiCheat|BattlEye|BEService|BEClient|BEDaisy|PnkBstr|npgg|xigncode|vgc\b|vgk|FACEIT|Ricochet|VRChat)", RegexOptions.IgnoreCase);
-bool HasAntiCheat(string dir) => Directory.EnumerateFileSystemEntries(dir, "*", walk).Any(f => antiCheat.IsMatch(Path.GetFileName(f)));
+var protectionScan = new EnumerationOptions
+{
+    RecurseSubdirectories = true, IgnoreInaccessible = false, AttributesToSkip = FileAttributes.ReparsePoint
+};
+bool HasAntiCheat(string dir) => Directory.EnumerateFileSystemEntries(dir, "*", protectionScan)
+    .Any(f => antiCheat.IsMatch(Path.GetFileName(f)));
+void RequireSafeFolder(string exe)
+{
+    if (HasAntiCheat(GameDir(exe)))
+        throw new InvalidOperationException("Anti-cheat detected. Game left untouched: " + exe);
+}
 
 // Only the real injector: in Virtual Desktop's folder, not a link, validly signed by Virtual Desktop.
 bool VdInjectorOk()
@@ -333,6 +378,7 @@ void InjectGameProcesses(string dir, bool untilClosed = false, CancellationToken
 // only for a game with no openvr_api.dll to swap, since starting an OpenVR game plainly would start SteamVR.
 List<string> PlanRoutes(string exe, bool forceOc)
 {
+    RequireSafeFolder(exe);
     if (forceOc) return new() { "opencomposite" };
     var plan = new List<string>();
     if (OculusNative(exe)) plan.Add("oculus");
@@ -415,19 +461,24 @@ void Launch(string exe, string args = "", bool forceOc = false, bool wait = fals
 {
     exe = CheckExe(exe);
     if (!File.Exists(exe)) throw new FileNotFoundException("The game's exe was not found.", exe);
+    var plan = PlanRoutes(exe, forceOc);
+    var dir = GameDir(exe);
+    if (GameRunning(dir)) throw new InvalidOperationException("The game is already running. Close it, then launch it again.");
     if (!auto)
     {
-        Thread? single = (!forceOc && OculusNative(exe)) ? StartOculus(exe, args, wait, CancellationToken.None).Watcher : StartXr(exe, args, forceOc || NeedsOc(exe), wait).Watcher;
+        Thread? single = plan[0] == "oculus" ? StartOculus(exe, args, wait, CancellationToken.None).Watcher : StartXr(exe, args, plan[0] == "opencomposite", wait).Watcher;
         if (wait) single?.Join(); // command line: stay until the game is closed and restored
         return;
     }
-    var dir = GameDir(exe);
-    if (GameRunning(dir)) throw new InvalidOperationException("The game is already running. Close it, then launch it again.");
-    var plan = PlanRoutes(exe, forceOc);
     for (int i = 0; i < plan.Count; i++)
     {
+        if (i > 0)
+        {
+            RequireSafeFolder(exe);
+            if (GameRunning(dir)) throw new InvalidOperationException("Game restarted. Retry cancelled.");
+        }
         var cts = new CancellationTokenSource();
-        Process? started; Thread? watcher; string? why = null;
+        Process? started; Thread? watcher = null; string? why = null;
         try
         {
             (started, watcher) = plan[i] switch
@@ -442,10 +493,12 @@ void Launch(string exe, string args = "", bool forceOc = false, bool wait = fals
         catch (Exception e) when (e is not FileNotFoundException) { why = "could not start (" + e.Message + ")"; }
         // This route did not work: stop its injection, put the game folder back, then go on.
         cts.Cancel();
+        if (plan[i] == "oculus") watcher?.Join();
+        // Propagate the final failure. Never start another route after incomplete recovery.
         for (int tries = 0; tries < 10; tries++)
         {
             try { RestoreOc(exe); break; }
-            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { Thread.Sleep(1000); } // a DLL still in use
+            catch (Exception e) when (tries < 9 && (e is IOException or UnauthorizedAccessException)) { Thread.Sleep(1000); }
         }
         var next = i + 1 < plan.Count ? plan[i + 1] : null;
         note?.Invoke(next != null ? $"The game {why} with {RouteName(plan[i])}. Trying {RouteName(next)}." : $"The game {why} with {RouteName(plan[i])}.");
@@ -479,9 +532,35 @@ using var single = new Mutex(true, @"Local\VdxrLauncher", out bool firstInstance
 if (!firstInstance) return; // two windows would overwrite each other's list
 
 List<string> games = LoadJson<List<string>>(store).Where(ValidExe).Distinct().ToList();
-// Undo any swap left behind (the launcher was closed or crashed while a game ran). A DLL still in use is skipped.
-var startupGames = games.ToList();
-Task.Run(() => { foreach (var g in startupGames) { try { RestoreOc(g); } catch { } } });
+// Finish recovery before enabling launch. CLI-only games may not be in the library.
+var pendingDir = Path.Combine(Path.GetDirectoryName(store)!, "state");
+var recover = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+var recoveryErrors = new List<string>();
+if (Directory.Exists(pendingDir))
+{
+    foreach (var file in Directory.GetFiles(pendingDir, "*.pending"))
+    {
+        try
+        {
+            var entry = JsonSerializer.Deserialize<Journal>(File.ReadAllText(file)) ?? throw new JsonException();
+            var exe = CheckExe(entry.Exe);
+            if (!file.Equals(Pending(exe), StringComparison.OrdinalIgnoreCase)) throw new IOException("Unexpected recovery path");
+            recover.Add(exe);
+        }
+        catch (Exception e) { recoveryErrors.Add(file + " - " + e.Message); }
+    }
+}
+foreach (var game in recover.Concat(games).Distinct(StringComparer.OrdinalIgnoreCase))
+{
+    try
+    {
+        // Also support legacy swaps made before journals existed.
+        if (File.Exists(Pending(game)) || (Directory.Exists(GameDir(game)) && GameDlls(game).Any(d => File.Exists(d + Bak))))
+            RestoreOc(game);
+    }
+    catch (Exception e) { recoveryErrors.Add(game + " - " + e.Message); }
+}
+if (recoveryErrors.Count > 0) MessageBox.Show(string.Join(Environment.NewLine, recoveryErrors), "Recovery pending");
 void Save()
 {
     Directory.CreateDirectory(Path.GetDirectoryName(store)!);

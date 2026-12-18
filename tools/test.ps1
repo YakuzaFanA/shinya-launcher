@@ -829,6 +829,68 @@ try {
         $failures.Add($_.Exception.Message)
     }
     Write-CaseResult -Name 'openvr-configured-unity-game-is-not-sent-to-the-oculus-route' -Failures $failures.ToArray()
+
+    # 23. --plan: the ranked ways to start a game, from its files. Direct never appears for a game with an openvr_api.dll (it would start SteamVR).
+    $failures = New-Object 'System.Collections.Generic.List[string]'
+    try {
+        $plans = @(
+            @{ Name = 'openvr-only';   Files = @('openvr_api.dll');                                  Expect = 'opencomposite' },
+            @{ Name = 'openvr-and-xr'; Files = @('openvr_api.dll', 'openxr_loader.dll');             Expect = 'direct' },
+            @{ Name = 'plain';         Files = @();                                                  Expect = 'direct' }
+        )
+        if ($vdInstalled) {
+            $plans += @{ Name = 'oculus-and-openvr';  Files = @('OVRPlugin.dll', 'openvr_api.dll');                         Expect = 'oculus,opencomposite' }
+            $plans += @{ Name = 'oculus-and-xr';      Files = @('OVRPlugin.dll', 'OculusXRPlugin.dll', 'openvr_api.dll');   Expect = 'oculus,direct' }
+        }
+        foreach ($c in $plans) {
+            $dir = Join-Path $tempRoot ("case23-{0}" -f $c.Name)
+            $null = New-Item -ItemType Directory -Path $dir -Force
+            Copy-Item -LiteralPath $srcExe -Destination (Join-Path $dir 'G.exe')
+            foreach ($f in $c.Files) { Copy-Item -LiteralPath $srcVersionDll -Destination (Join-Path $dir $f) }
+            $got = (Invoke-Launcher -ExePath $exeFullPath -CliArgs @('--plan', ('"{0}"' -f (Join-Path $dir 'G.exe')))).StdOut.Trim()
+            if ($got -ne $c.Expect) { $failures.Add("$($c.Name): plan was '$got', expected '$($c.Expect)'") }
+        }
+    } catch {
+        $failures.Add($_.Exception.Message)
+    }
+    Write-CaseResult -Name 'plan-ranks-the-routes-and-never-offers-direct-to-an-openvr-only-game' -Failures $failures.ToArray()
+
+    # 24. --auto: a game that closes right away gets the swap undone at once and the next route tried; with none left it fails with a clear message
+    $failures = New-Object 'System.Collections.Generic.List[string]'
+    try {
+        $dir = Join-Path $tempRoot 'case24-closes-at-once'
+        $null = New-Item -ItemType Directory -Path $dir -Force
+        $gameExe = Join-Path $dir 'G.exe'; $dllPath = Join-Path $dir 'openvr_api.dll'
+        Copy-Item -LiteralPath $srcExe -Destination $gameExe          # hostname.exe prints and exits at once
+        Copy-Item -LiteralPath $srcVersionDll -Destination $dllPath
+        $before = Get-FileSha256 $dllPath
+        $watch = [Diagnostics.Stopwatch]::StartNew()
+        $res = Invoke-Launcher -ExePath $exeFullPath -CliArgs @('--launch', '--auto', '--wait', ('"{0}"' -f $gameExe))
+        $watch.Stop()
+        if ($res.ExitCode -ne 1) { $failures.Add("exited $($res.ExitCode), expected 1") }
+        if ($res.StdErr -notmatch 'closed right away') { $failures.Add("no 'closed right away' message: $($res.StdErr)") }
+        if ((Get-FileSha256 $dllPath) -ne $before) { $failures.Add('the DLL was not put back at once') }
+        if (@(Get-ChildItem -LiteralPath $dir -Force | Where-Object { $_.Name -like '*.vdxr-*' }).Count -gt 0) { $failures.Add('files left behind') }
+        if ($watch.Elapsed.TotalSeconds -gt 45) { $failures.Add("took $([int]$watch.Elapsed.TotalSeconds) s, expected well under 45") }
+        if ($vdInstalled) {
+            # Two routes: the Oculus one fails, the launcher says so, moves to OpenComposite, which also fails.
+            $dir2 = Join-Path $tempRoot 'case24-two-routes'
+            $null = New-Item -ItemType Directory -Path $dir2 -Force
+            $gameExe2 = Join-Path $dir2 'G.exe'; $dll2 = Join-Path $dir2 'openvr_api.dll'
+            Copy-Item -LiteralPath $srcExe -Destination $gameExe2
+            Copy-Item -LiteralPath $srcVersionDll -Destination $dll2
+            Copy-Item -LiteralPath $srcVersionDll -Destination (Join-Path $dir2 'OVRPlugin.dll')
+            $before2 = Get-FileSha256 $dll2
+            $res2 = Invoke-Launcher -ExePath $exeFullPath -CliArgs @('--launch', '--auto', '--wait', ('"{0}"' -f $gameExe2))
+            if ($res2.ExitCode -ne 1) { $failures.Add("two routes: exited $($res2.ExitCode), expected 1") }
+            if ($res2.StdErr -notmatch "Oculus runtime\. Trying OpenComposite") { $failures.Add("two routes: no switch message: $($res2.StdErr)") }
+            if ($res2.StdErr -notmatch 'every way the launcher has') { $failures.Add("two routes: no final message: $($res2.StdErr)") }
+            if ((Get-FileSha256 $dll2) -ne $before2) { $failures.Add('two routes: the DLL was not put back') }
+        }
+    } catch {
+        $failures.Add($_.Exception.Message)
+    }
+    Write-CaseResult -Name 'auto-launch-retries-the-next-route-and-restores-when-a-game-closes-at-once' -Failures $failures.ToArray()
 } finally {
     foreach ($junction in $createdJunctions) {
         if (Test-Path -LiteralPath $junction) {

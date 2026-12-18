@@ -267,13 +267,13 @@ void SetSteamIds(ProcessStartInfo psi, string exe)
 // Load the injector into every game process that starts from the game's folder, for 90 s after the launch. Steam games start
 // through a stub exe and Steam, so the real game is a later process. Each process is looked at once, and only after its
 // loader has started. The command line (--wait) also stays until the game has closed: nothing from it running for 15 s.
-void InjectGameProcesses(string dir, bool untilClosed = false)
+void InjectGameProcesses(string dir, bool untilClosed = false, CancellationToken stop = default)
 {
     var prefix = dir.TrimEnd('\\') + @"\";
     var seen = new HashSet<int>();
     var injected = new HashSet<int>();
     var lastAlive = DateTime.Now;
-    for (var end = DateTime.Now.AddSeconds(90); DateTime.Now < end || (untilClosed && injected.Count > 0); Thread.Sleep(100))
+    for (var end = DateTime.Now.AddSeconds(90); !stop.IsCancellationRequested && (DateTime.Now < end || (untilClosed && injected.Count > 0)); Thread.Sleep(100))
     {
         var all = Process.GetProcesses();
         foreach (var q in all)
@@ -294,34 +294,46 @@ void InjectGameProcesses(string dir, bool untilClosed = false)
     }
 }
 
-// Launch with the runtime forced to VDXR for this process only; the system-wide setting is untouched.
-// OpenComposite is applied automatically to SteamVR-only games, and any earlier swap is undone for the rest.
-// A game with its own Oculus plugin (and no anti-cheat) starts the way the Games tab starts it instead.
-void Launch(string exe, string args = "", bool forceOc = false, bool wait = false)
+// The ways to start a game, best first. "oculus": Virtual Desktop's own runtime injected (the Games tab's way, no file changed).
+// "opencomposite": OpenVR calls become OpenXR (DLL swap, undone afterwards). "direct": a plain start with VDXR as the OpenXR runtime,
+// only for a game with no openvr_api.dll to swap, since starting an OpenVR game plainly would start SteamVR.
+List<string> PlanRoutes(string exe, bool forceOc)
 {
-    exe = CheckExe(exe);
-    if (!File.Exists(exe)) throw new FileNotFoundException("The game's exe was not found.", exe);
-    if (!forceOc && OculusNative(exe))
+    if (forceOc) return new() { "opencomposite" };
+    var plan = new List<string>();
+    if (OculusNative(exe)) plan.Add("oculus");
+    plan.Add(NeedsOc(exe) ? "opencomposite" : "direct");
+    return plan;
+}
+string RouteName(string route) => route switch { "oculus" => "Virtual Desktop's Oculus runtime", "opencomposite" => "OpenComposite", _ => "a plain start with VDXR" };
+
+// "oculus": start the game and load Virtual Desktop's injector into it. Returns the process we started (null when Steam did) and the watcher thread.
+(Process? Started, Thread Watcher) StartOculus(string exe, string args, bool wait, CancellationToken stop)
+{
+    var gameDir = GameDir(exe);
+    RestoreOc(exe); // an earlier OpenComposite swap would still be in the game folder
+    Process? started = null;
+    if (args == "" && SteamId(exe) is string steamId)
+        Process.Start(new ProcessStartInfo("steam://rungameid/" + steamId) { UseShellExecute = true })?.Dispose(); // Steam starts it with the game's own launch options; the watcher finds the process by its folder
+    else
     {
-        var gameDir = GameDir(exe);
-        RestoreOc(exe); // an earlier OpenComposite swap would still be in the game folder
-        if (args == "" && SteamId(exe) is string steamId)
-            Process.Start(new ProcessStartInfo("steam://rungameid/" + steamId) { UseShellExecute = true })?.Dispose(); // Steam starts it with the game's own launch options; the watcher below finds the process by its folder
-        else
-        {
-            var opsi = new ProcessStartInfo(exe, args) { UseShellExecute = false, WorkingDirectory = gameDir };
-            // A pure Oculus game ignores this; one whose Oculus plugin speaks OpenXR (Unity) must not pick some other OpenXR runtime.
-            if (File.Exists(Runtime)) opsi.Environment["XR_RUNTIME_JSON"] = Runtime;
-            SetSteamIds(opsi, exe);
-            Process.Start(opsi)?.Dispose();
-        }
-        if (wait) InjectGameProcesses(gameDir, untilClosed: true);
-        else new Thread(() => InjectGameProcesses(gameDir)) { IsBackground = true }.Start();
-        return;
+        var opsi = new ProcessStartInfo(exe, args) { UseShellExecute = false, WorkingDirectory = gameDir };
+        // A pure Oculus game ignores this; one whose Oculus plugin speaks OpenXR (Unity) must not pick some other OpenXR runtime.
+        if (File.Exists(Runtime)) opsi.Environment["XR_RUNTIME_JSON"] = Runtime;
+        SetSteamIds(opsi, exe);
+        started = Process.Start(opsi);
     }
+    var watcher = new Thread(() => InjectGameProcesses(gameDir, untilClosed: wait, stop)) { IsBackground = true };
+    watcher.Start();
+    return (started, watcher);
+}
+
+// "opencomposite" (swapped) or "direct": start with the runtime forced to VDXR for this process only; the system-wide setting is untouched.
+// Watcher is null when nothing needs restoring afterwards.
+(Process? Started, Thread? Watcher) StartXr(string exe, string args, bool swapped, bool wait)
+{
     var runtime = Is64(exe) ? Runtime : Runtime32;
     if (!File.Exists(runtime)) throw new FileNotFoundException("VDXR was not found. Install Virtual Desktop Streamer and try again.", runtime);
-    bool swapped = forceOc || NeedsOc(exe);
     if (swapped && GameRunning(GameDir(exe))) throw new InvalidOperationException("The game is already running. Close it, then launch it again.");
     if (swapped) ApplyOc(exe); else RestoreOc(exe);
     var psi = new ProcessStartInfo(exe, args) { UseShellExecute = false, WorkingDirectory = Path.GetDirectoryName(exe)! };
@@ -341,26 +353,88 @@ void Launch(string exe, string args = "", bool forceOc = false, bool wait = fals
         else p = Process.Start(psi);
     }
     catch { if (swapped) RestoreOc(exe); throw; } // the game never started, so leave its folder as it was
-    if (!swapped || (p == null && !viaSteam)) return;
-    if (wait) RestoreWhenDone(exe, p); // command line: stay until the game is closed and restored
-    else new Thread(() => RestoreWhenDone(exe, p)) { IsBackground = true }.Start();
+    if (!swapped || (p == null && !viaSteam)) return (p, null);
+    var watcher = new Thread(() => RestoreWhenDone(exe, p)) { IsBackground = true };
+    watcher.Start();
+    return (p, watcher);
 }
 
-// CLI: --launch [--oc] [--wait] <exe> [args...] (--oc forces the swap, --wait stays until the game closes and restores)  |   --restore <exe>   |   --scan <folder>   |   --needs-oc <exe>   |   --oculus-native <exe>
-if (args.Length >= 2 && args[0] is "--scan" or "--needs-oc" or "--oculus-native" or "--restore" or "--launch")
+// Did the start work? "ok": something from the game folder was still running 20 s after it first appeared. "failed": it appeared and was
+// gone within those 20 s (a Steam stub handing over to the real game gets 5 s). "unknown": nothing appeared in 60 s, so there is nothing
+// to judge and no retry (Steam may be asking something, or the game is slow).
+string WatchStart(string dir, Process? started)
+{
+    var begin = DateTime.Now; var lastAlive = begin; DateTime? first = started != null ? begin : null;
+    for (; ; Thread.Sleep(500))
+    {
+        var now = DateTime.Now;
+        bool alive = GameRunning(dir) || (started != null && !started.HasExited);
+        if (alive) { first ??= now; lastAlive = now; if (now - first.Value >= TimeSpan.FromSeconds(20)) return "ok"; }
+        else if (first == null) { if (now - begin > TimeSpan.FromSeconds(60)) return "unknown"; }
+        else if (now - lastAlive > TimeSpan.FromSeconds(5)) return "failed";
+    }
+}
+
+// Start a game. Without auto, the single best route is used, as before. With auto, each route in PlanRoutes is tried in turn: when a game
+// closes right away, the swap is undone (or the injection stopped) and the next route starts at once. note reports each switch.
+void Launch(string exe, string args = "", bool forceOc = false, bool wait = false, bool auto = false, Action<string>? note = null)
+{
+    exe = CheckExe(exe);
+    if (!File.Exists(exe)) throw new FileNotFoundException("The game's exe was not found.", exe);
+    if (!auto)
+    {
+        Thread? single = (!forceOc && OculusNative(exe)) ? StartOculus(exe, args, wait, CancellationToken.None).Watcher : StartXr(exe, args, forceOc || NeedsOc(exe), wait).Watcher;
+        if (wait) single?.Join(); // command line: stay until the game is closed and restored
+        return;
+    }
+    var dir = GameDir(exe);
+    if (GameRunning(dir)) throw new InvalidOperationException("The game is already running. Close it, then launch it again.");
+    var plan = PlanRoutes(exe, forceOc);
+    for (int i = 0; i < plan.Count; i++)
+    {
+        var cts = new CancellationTokenSource();
+        Process? started; Thread? watcher; string? why = null;
+        try
+        {
+            (started, watcher) = plan[i] switch
+            {
+                "oculus" => StartOculus(exe, args, wait, cts.Token),
+                "opencomposite" => StartXr(exe, args, true, wait),
+                _ => StartXr(exe, args, false, wait),
+            };
+            if (WatchStart(dir, started) != "failed") { if (wait) watcher?.Join(); return; }
+            why = "closed right away";
+        }
+        catch (Exception e) when (e is not FileNotFoundException) { why = "could not start (" + e.Message + ")"; }
+        // This route did not work: stop its injection, put the game folder back, then go on.
+        cts.Cancel();
+        for (int tries = 0; tries < 10; tries++)
+        {
+            try { RestoreOc(exe); break; }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { Thread.Sleep(1000); } // a DLL still in use
+        }
+        var next = i + 1 < plan.Count ? plan[i + 1] : null;
+        note?.Invoke(next != null ? $"The game {why} with {RouteName(plan[i])}. Trying {RouteName(next)}." : $"The game {why} with {RouteName(plan[i])}.");
+    }
+    throw new InvalidOperationException("The game closed right away with every way the launcher has: " + string.Join(", ", plan.Select(RouteName)) + ".");
+}
+
+// CLI: --launch [--oc] [--wait] [--auto] <exe> [args...] (--oc forces the swap, --wait stays until the game closes and restores, --auto tries the next route when a game closes right away)  |   --plan <exe>  |   --restore <exe>   |   --scan <folder>   |   --needs-oc <exe>   |   --oculus-native <exe>
+if (args.Length >= 2 && args[0] is "--scan" or "--needs-oc" or "--oculus-native" or "--plan" or "--restore" or "--launch")
 {
     try
     {
         if (args[0] == "--scan") FindVrGames(args[1]).ForEach(Console.WriteLine);
         else if (args[0] == "--needs-oc") Console.WriteLine(NeedsOc(CheckExe(args[1])));
         else if (args[0] == "--oculus-native") Console.WriteLine(OculusNative(CheckExe(args[1])));
+        else if (args[0] == "--plan") Console.WriteLine(string.Join(",", PlanRoutes(CheckExe(args[1]), false)));
         else if (args[0] == "--restore") RestoreOc(args[1]);
         else
         {
-            int i = 1; bool oc = false, wait = false;
-            while (i < args.Length && args[i] is "--oc" or "--wait") { if (args[i++] == "--oc") oc = true; else wait = true; }
+            int i = 1; bool oc = false, wait = false, auto = false;
+            while (i < args.Length && args[i] is "--oc" or "--wait" or "--auto") { var flag = args[i++]; if (flag == "--oc") oc = true; else if (flag == "--wait") wait = true; else auto = true; }
             var rest = args.Skip(i).ToArray();
-            Launch(rest[0], string.Join(' ', rest.Skip(1)), oc, wait);
+            Launch(rest[0], string.Join(' ', rest.Skip(1)), oc, wait, auto, m => Console.Error.WriteLine(m));
         }
     }
     catch (Exception e) { Console.Error.WriteLine(e.Message); Environment.Exit(1); } // every command fails the same way: message on stderr, exit 1
@@ -435,10 +509,14 @@ B("Remove", (_, _) =>
     int at = list.SelectedIndex;
     games.Remove(s); Save(); Refresh(at);
 });
-B("Launch in VR", (_, _) =>
+B("Launch in VR", async (_, _) =>
 {
     if (list.SelectedItem is not string s) { MessageBox.Show("Select a game in the list first.", "Nothing selected"); return; }
-    try { Launch(s); } catch (Exception e) { MessageBox.Show(e.Message, "Launch failed"); }
+    // Off the window thread: the launcher watches the game for a while, and tries the next way to start it if it closes right away.
+    bar.Enabled = false; form.Text = "VDXR Launcher - starting...";
+    try { await Task.Run(() => Launch(s, auto: true, note: m => form.BeginInvoke(() => form.Text = "VDXR Launcher - " + m))); }
+    catch (Exception e) { MessageBox.Show(e.Message, "Launch failed"); }
+    finally { bar.Enabled = true; form.Text = "VDXR Launcher"; }
 }, main: true);
 void ShowEmpty() => empty.Visible = games.Count == 0;
 form.Controls.Add(empty);

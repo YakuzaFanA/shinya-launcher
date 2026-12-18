@@ -2,7 +2,19 @@
 
 This launcher bundles a patched build of [OpenComposite](https://gitlab.com/znixian/OpenOVR), an open-source project that translates SteamVR/OpenVR calls to OpenXR. The built DLL is not stored in git. Instead, this repo includes `opencomposite.patch` (two small edits) so anyone can rebuild it from source.
 
-## Steps
+The launcher needs two builds: 64-bit for 64-bit games and 32-bit for 32-bit games. Both come from the same patched source.
+
+## Quick way
+
+Do steps 1, 3 and 4 below, then run this from the launcher folder. It applies the patch, builds both, copies the DLLs into `opencomposite\` and writes their hashes into `Program.cs`:
+
+```
+powershell -File tools\build-opencomposite.ps1 -Source C:\path\to\OpenOVR
+```
+
+Then rebuild the launcher and run `tools\test.ps1`. Everything is local; nothing is downloaded by the script.
+
+## Steps (by hand)
 
 1. **Get the source** (`openxr` branch, commit `cff07db`):
    ```
@@ -16,24 +28,31 @@ This launcher bundles a patched build of [OpenComposite](https://gitlab.com/znix
    ```
    git apply <path to opencomposite.patch>
    ```
-   This implements `BaseCompositor::GetFrameTimeRemaining` (returning a fixed `0.0055` seconds instead of aborting on a stub) and adds a missing `#include <chrono>` in `DrvOpenXR/XrHMD.cpp` so it compiles with current Visual Studio.
+   The patch edits six files: `GetFrameTimeRemaining` returns a fixed value instead of aborting; action names that differ only by a space or underscore are matched; empty default binding files are skipped; head-locked overlays follow the head; the standing origin is centred on the player once tracking settles and again after a system recentre (optional forward shift read from `%APPDATA%\VdxrLauncher\recenter-forward.txt`); and a missing `#include <chrono>` is added so it compiles with current Visual Studio.
 
 3. **Install the required tools**: Visual Studio with the Desktop development with C++ workload and the optional component "C++ ATL for latest build tools" (`Microsoft.VisualStudio.Component.VC.ATL`), CMake and Ninja (both ship with Visual Studio), and 7-Zip.
 
 4. **Add the Vulkan libraries**: download `https://znix.xyz/random/vulkan-1.1.85.0-minisdk.7z` (about 1.9 MB, headers and `.lib` files only) and extract it so `libs\vulkan\Lib\vulkan-1.lib` exists inside the clone.
 
-5. **Build** from an x64 Native Tools Command Prompt (or run `vcvars64.bat` first):
+5. **Build 64-bit** from an x64 Native Tools Command Prompt (or run `vcvars64.bat` first):
    ```
    cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
    cmake --build build
    ```
    This produces `build\bin\vrclient_x64.dll`.
 
-6. **Copy the DLL** into the launcher project and rename it to `opencomposite\openvr_api.dll`.
+6. **Build 32-bit** the same way from an x86 prompt (or `vcvars32.bat` first), into a separate folder:
+   ```
+   cmake -S . -B build32 -G Ninja -DCMAKE_BUILD_TYPE=Release
+   cmake --build build32
+   ```
+   This produces `build32\bin\vrclient.dll`.
 
-7. **Update the pinned hash**: run `Get-FileHash -Algorithm SHA256 opencomposite\openvr_api.dll` and paste the hash into the `OcSha256` constant near the top of `Program.cs`. The launcher refuses any DLL whose hash does not match on purpose, and every rebuild produces a different hash, so repeat this step after each build.
+7. **Copy the DLLs** into the launcher project: `vrclient_x64.dll` as `opencomposite\openvr_api.dll`, and `vrclient.dll` as `opencomposite\openvr_api32.dll`.
 
-8. **Test** the result with `tools\test.ps1`.
+8. **Update the pinned hashes**: run `Get-FileHash -Algorithm SHA256` on each and paste them into `OcSha256` (64-bit) and `OcSha256x86` (32-bit) near the top of `Program.cs`. The launcher refuses any DLL whose hash does not match on purpose, and every rebuild produces a different hash, so repeat this after each build.
+
+9. **Test** the result with `tools\test.ps1`.
 
 ## License
 

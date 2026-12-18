@@ -105,11 +105,23 @@ byte[] OcBytes(string path, string sha)
     return bytes;
 }
 
+// The recovery record for one game: what each swapped file was and became (SHA-256), kept outside the game folder.
+string Digest(byte[] bytes) => Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(bytes));
+string Pending(string exe) => Path.Combine(Path.GetDirectoryName(store)!, "state", Digest(System.Text.Encoding.UTF8.GetBytes(GameDir(exe).ToUpperInvariant())) + ".pending");
+Journal? ReadJournal(string exe)
+{
+    var path = Pending(exe);
+    if (!File.Exists(path)) return null;
+    try { return JsonSerializer.Deserialize<Journal>(File.ReadAllText(path)) ?? throw new JsonException(); }
+    catch (JsonException) { throw new IOException("The recovery record is unreadable, so nothing was changed: " + path); }
+}
+
 // Swap each 64-bit or 32-bit openvr_api.dll for OpenComposite's build of the same bitness, keeping the original beside it. Safe to repeat.
 void ApplyOc(string exe) => Locked(() => ApplyOcLocked(exe));
 void ApplyOcLocked(string exe)
 {
     exe = CheckExe(exe);
+    var todo = new List<(string Dll, byte[] Cur, byte[] Oc)>();
     int n = 0;
     foreach (var dll in GameDlls(exe))
     {
@@ -121,6 +133,16 @@ void ApplyOcLocked(string exe)
         if (cur.AsSpan().SequenceEqual(ocBytes)) continue; // already swapped
         // A game that ships its own OpenComposite, with no backup of ours, is the user's choice: leave it alone.
         if (IsOc(cur) && !File.Exists(dll + Bak)) continue;
+        todo.Add((dll, cur, ocBytes));
+    }
+    if (n == 0) throw new InvalidOperationException("No openvr_api.dll found in the game folder.");
+    // Write down what every original looks like before anything changes, so a restore can prove it put back the right file.
+    var journal = ReadJournal(exe) ?? new Journal(exe, new());
+    foreach (var t in todo.Where(t => !IsOc(t.Cur) && !journal.Changes.Any(c => c.Path == t.Dll)))
+        journal.Changes.Add(new(t.Dll, Digest(t.Cur), Digest(t.Oc)));
+    if (journal.Changes.Count > 0) { Directory.CreateDirectory(Path.GetDirectoryName(Pending(exe))!); WriteAtomic(Pending(exe), JsonSerializer.Serialize(journal)); }
+    foreach (var (dll, cur, ocBytes) in todo)
+    {
         // Back up only a real original (or a game update). An older OpenComposite build must never overwrite the backup.
         // Write the bytes read above, not a second read of the file, and replace in one step.
         if (!IsOc(cur))
@@ -136,19 +158,31 @@ void ApplyOcLocked(string exe)
         }
         finally { File.Delete(tmp); } // gone after a good swap; removed if the swap failed
     }
-    if (n == 0) throw new InvalidOperationException("No openvr_api.dll found in the game folder.");
 }
 
 void RestoreOc(string exe) => Locked(() => RestoreOcLocked(exe));
 void RestoreOcLocked(string exe)
 {
     exe = CheckExe(exe);
-    if (!Directory.Exists(GameDir(exe))) return; // the game was uninstalled, nothing to undo
+    if (!Directory.Exists(GameDir(exe))) { File.Delete(Pending(exe)); return; } // the game was uninstalled, nothing to undo
+    var journal = ReadJournal(exe);
     foreach (var dll in GameDlls(exe).Where(d => File.Exists(d + Bak)).ToList())
     {
         // Only undo our own swap. If the game updated the DLL since, the backup is stale: drop it and keep the new DLL.
-        if (IsOc(File.ReadAllBytes(dll))) File.Move(dll + Bak, dll, true); else File.Delete(dll + Bak);
+        if (IsOc(File.ReadAllBytes(dll)))
+        {
+            // The backup must still be the file we saw before the swap. If not, keep both files for the user to look at.
+            if (journal?.Changes.FirstOrDefault(c => c.Path == dll) is { } c && Digest(File.ReadAllBytes(dll + Bak)) != c.Original)
+                throw new IOException("The saved copy of the game's own file changed, so it was not put back. Both files are kept for review: " + dll + Bak);
+            File.Move(dll + Bak, dll, true);
+        }
+        else File.Delete(dll + Bak);
     }
+    if (journal == null) return;
+    // Done only when every file we swapped is the original again, or the game has replaced it since.
+    var open = journal.Changes.Where(c => File.Exists(c.Path) && Digest(File.ReadAllBytes(c.Path)) == c.Replacement).ToList();
+    if (open.Count > 0) throw new IOException("Could not confirm the original file is back: " + open[0].Path);
+    File.Delete(Pending(exe));
 }
 
 // A SteamVR-only game: has an openvr_api.dll (64-bit or 32-bit) and no OpenXR or Oculus path of its own.
@@ -596,3 +630,6 @@ static class Native
         finally { Marshal.DestroyStructure<TrustFile>(filePtr); Marshal.FreeHGlobal(filePtr); } // destroy frees the path string copied in above
     }
 }
+
+record Swap(string Path, string Original, string Replacement);
+record Journal(string Exe, List<Swap> Changes);

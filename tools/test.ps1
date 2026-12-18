@@ -891,6 +891,45 @@ try {
         $failures.Add($_.Exception.Message)
     }
     Write-CaseResult -Name 'auto-launch-retries-the-next-route-and-restores-when-a-game-closes-at-once' -Failures $failures.ToArray()
+
+    # 25. Recovery journal: a swap writes one, a tampered backup is never put back, a normal restore removes it
+    $failures = New-Object 'System.Collections.Generic.List[string]'
+    try {
+        $dir = Join-Path $tempRoot 'case25-journal'
+        $null = New-Item -ItemType Directory -Path $dir -Force
+        $gameExe = Join-Path $dir 'G.exe'; $dllPath = Join-Path $dir 'openvr_api.dll'; $bakPath = "$dllPath.vdxr-bak"
+        Copy-Item -LiteralPath $srcExe -Destination $gameExe
+        Copy-Item -LiteralPath $srcVersionDll -Destination $dllPath
+        $q = '"{0}"' -f $gameExe
+        $stateDir = Join-Path ([Environment]::GetFolderPath('ApplicationData')) 'VdxrLauncher\state'
+        $mine = { @(Get-ChildItem -LiteralPath $stateDir -Filter '*.pending' -ErrorAction SilentlyContinue | Where-Object { (Get-Content -LiteralPath $_.FullName -Raw) -like "*case25-journal*" }) }
+
+        $null = Invoke-Launcher -ExePath $exeFullPath -CliArgs @('--launch', '--oc', $q) -WaitAfterSeconds 1
+        if (@(& $mine).Count -ne 1) { $failures.Add('no recovery journal after the swap') }
+        $swapped = Get-FileSha256 $dllPath
+        Add-TrailingByte $bakPath                                   # someone changed the backup
+        $r = Invoke-Launcher -ExePath $exeFullPath -CliArgs @('--restore', $q)
+        if ($r.ExitCode -ne 1) { $failures.Add("tampered backup: restore exited $($r.ExitCode), expected 1") }
+        if ((Get-FileSha256 $dllPath) -ne $swapped) { $failures.Add('tampered backup was put in the game') }
+        if (-not (Test-Path -LiteralPath $bakPath)) { $failures.Add('tampered backup was deleted instead of kept for review') }
+        if (@(& $mine).Count -ne 1) { $failures.Add('journal was dropped although the restore failed') }
+
+        # a clean swap and restore on a second game removes its journal
+        $dir2 = Join-Path $tempRoot 'case25-journal-clean'
+        $null = New-Item -ItemType Directory -Path $dir2 -Force
+        $g2 = Join-Path $dir2 'G.exe'; $d2 = Join-Path $dir2 'openvr_api.dll'
+        Copy-Item -LiteralPath $srcExe -Destination $g2; Copy-Item -LiteralPath $srcVersionDll -Destination $d2
+        $orig2 = Get-FileSha256 $d2
+        $null = Invoke-Launcher -ExePath $exeFullPath -CliArgs @('--launch', '--oc', ('"{0}"' -f $g2)) -WaitAfterSeconds 1
+        $r2 = Invoke-Launcher -ExePath $exeFullPath -CliArgs @('--restore', ('"{0}"' -f $g2))
+        if ($r2.ExitCode -ne 0 -or (Get-FileSha256 $d2) -ne $orig2) { $failures.Add('clean restore failed') }
+        $left = @(Get-ChildItem -LiteralPath $stateDir -Filter '*.pending' -ErrorAction SilentlyContinue | Where-Object { (Get-Content -LiteralPath $_.FullName -Raw) -like "*case25-journal-clean*" })
+        if ($left.Count -ne 0) { $failures.Add('journal left behind after a clean restore') }
+        & $mine | Remove-Item -Force -ErrorAction SilentlyContinue   # test's own leftover
+    } catch {
+        $failures.Add($_.Exception.Message)
+    }
+    Write-CaseResult -Name 'recovery-journal-is-written-verified-and-removed-and-a-tampered-backup-is-never-restored' -Failures $failures.ToArray()
 } finally {
     foreach ($junction in $createdJunctions) {
         if (Test-Path -LiteralPath $junction) {

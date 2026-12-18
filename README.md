@@ -32,7 +32,16 @@ Windows 11, Virtual Desktop Streamer installed, a Quest headset connected throug
 
 ## Build
 
-See [BUILD.md](BUILD.md). Tests: `powershell -File tools\test.ps1 -Exe .\out\VdxrLauncher.exe` (fake games only).
+You build everything yourself. You need Windows 11, the [.NET 10 SDK](https://dotnet.microsoft.com/download), Visual Studio with the "Desktop development with C++" workload (plus the ATL component), Git, 7-Zip, and Virtual Desktop Streamer.
+
+1. Clone OpenComposite and check out the commit the patch is for. Add its Vulkan libraries. Steps 1, 3 and 4 in [BUILD.md](BUILD.md).
+2. From this folder, build both OpenComposite DLLs and pin their hashes:
+   `powershell -File tools\build-opencomposite.ps1 -Source C:\path\to\OpenOVR`
+3. Build the launcher: `dotnet publish -c Release -o out`
+4. Test it. This only starts fake games, never a real one: `powershell -File tools\test.ps1 -Exe .\out\VdxrLauncher.exe`
+5. Run `out\VdxrLauncher.exe`.
+
+Do step 2 before step 3, because the launcher refuses any OpenComposite DLL whose hash it does not know.
 
 ## Credits and licenses
 

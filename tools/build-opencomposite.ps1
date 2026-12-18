@@ -19,8 +19,12 @@ if (-not $SkipBuild) {
     $head = (git -C $Source rev-parse --short HEAD).Trim()
     if ($head -ne 'cff07db') { throw "The clone is at $head, the patch is for cff07db. Run: git checkout cff07db" }
     # Apply the patch once. If it is already there, the reverse check passes and nothing changes.
+    # This check is expected to fail on a clean clone; Windows PowerShell 5.1 would stop the script on that message.
+    $prefs = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
     git -C $Source apply --reverse --check $patch 2>$null
-    if ($LASTEXITCODE -ne 0) {
+    $alreadyApplied = ($LASTEXITCODE -eq 0)
+    $ErrorActionPreference = $prefs
+    if (-not $alreadyApplied) {
         git -C $Source apply --check $patch
         if ($LASTEXITCODE -ne 0) { throw 'The patch does not apply to this clone (changed files?). Use a clean checkout of cff07db.' }
         git -C $Source apply $patch

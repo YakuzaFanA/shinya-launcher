@@ -32,6 +32,8 @@ Windows 11, Virtual Desktop Streamer installed, a Quest headset connected throug
 
 ## Build
 
+**Easy way:** after installing the tools below, run `powershell -File tools\setup.ps1`. It does all five steps. It downloads OpenComposite's source from gitlab.com and a 1.9 MB Vulkan archive from znix.xyz (checked against a pinned hash), and prints each download first. `-CheckOnly` only checks your tools.
+
 You build everything yourself. You need Windows 11, the [.NET 10 SDK](https://dotnet.microsoft.com/download), Visual Studio with the "Desktop development with C++" workload (plus the ATL component), Git, 7-Zip, and Virtual Desktop Streamer.
 
 1. Clone OpenComposite and check out the commit the patch is for. Add its Vulkan libraries. Steps 1, 3 and 4 in [BUILD.md](BUILD.md).

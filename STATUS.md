@@ -85,10 +85,12 @@ The swap worked, the game loaded our DLL, SteamVR never started, and the origina
 
 **Open Brush** (OpenXR direct to VDXR), one launcher run, no SteamVR comparison: Virtual Desktop's OpenXR runtime loaded, SteamVR never started, no files changed, picture, tracking and controls fine. It added about 1.7 GB of GPU memory.
 
+**Sister Location VR** (fan game, Unity with the OpenVR plugin, DLL swap): at first the game stayed open with no window, because Unity's `XRSDKOpenVR.dll` imports `VRHeadsetView` from `openvr_api.dll` and our OpenComposite build did not export it. The patch now exports it (both 64 and 32-bit). After that: Virtual Desktop's runtime loaded, SteamVR never started, picture, height and controls were fine, and the original DLL came back. Only tried with this one game.
+
 ## Not tested yet (needs the headset on and connected)
 
 - Second runs for Google Earth VR (both ways) and a repeat check of its hang on close; an Open Brush SteamVR comparison.
-- Other games: Sister Location VR, Help Wanted, Waltz of the Wizard, The Lab (folder scope), Aircar.
+- Other games: Help Wanted, Waltz of the Wizard, The Lab (folder scope), Aircar.
 - The retry with a real Steam handoff, and its 20-second rule.
 - The 32-bit OpenComposite build in a real game.
 - The window's launch button and its title updates.

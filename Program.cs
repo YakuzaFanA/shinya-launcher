@@ -12,8 +12,8 @@ var ocDll = Path.Combine(AppContext.BaseDirectory, "opencomposite", "openvr_api.
 var ocDll32 = Path.Combine(AppContext.BaseDirectory, "opencomposite", "openvr_api32.dll"); // the same patched source built for 32-bit games
 const string Bak = ".vdxr-bak";
 // Pinned: only these exact OpenComposite builds are ever copied into a game, so a swapped file next to the app is refused.
-const string OcSha256 = "0fa4e8c6b97402b4342a8e9294ef3df9a789553b94d1eac6c7fba033d657e496";
-const string OcSha256x86 = "dad712ce36199f8126ee809ae73fe1b8fc791663a60a41f38a1a1398a3933932";
+const string OcSha256 = "070ed2f0ad409fb182875cee7eb6924954e960e05e83f386cd5410643f18efc7";
+const string OcSha256x86 = "d2a26f3ca9952543f79ec4aa69aee5ee9331d90aa631e01ae20041dd5dd310c0";
 
 // Only absolute, local .exe paths are accepted, whether they come from the list file or the command line.
 string CheckExe(string exe)

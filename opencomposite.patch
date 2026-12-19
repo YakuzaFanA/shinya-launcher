@@ -47,6 +47,23 @@ index ffeab79..5abe7b2 100644
  #include "../OpenOVR/Misc/Config.h"
  #include "../OpenOVR/Misc/xrmoreutils.h"
  #include "../OpenOVR/Reimpl/BaseSystem.h"
+diff --git a/OCOVR/openvr_api.cpp b/OCOVR/openvr_api.cpp
+index a49444a..3fde830 100644
+--- a/OCOVR/openvr_api.cpp
++++ b/OCOVR/openvr_api.cpp
+@@ -141,6 +141,12 @@ VR_INTERFACE uint32_t VR_CALLTYPE VR_GetInitToken()
+ 	return current_init_token;
+ }
+ 
++VR_INTERFACE void* VR_CALLTYPE VRHeadsetView()
++{
++	EVRInitError error = VRInitError_None;
++	return VR_GetGenericInterface("IVRHeadsetView_001", &error);
++}
++
+ VR_INTERFACE char* VR_GetStringForHmdError(int err)
+ {
+ 	OOVR_ABORT("Stub");
 diff --git a/OpenOVR/Reimpl/BaseCompositor.cpp b/OpenOVR/Reimpl/BaseCompositor.cpp
 index da173a8..61f9ac8 100644
 --- a/OpenOVR/Reimpl/BaseCompositor.cpp
@@ -271,3 +288,17 @@ index 60b5264..9d8e468 100644
  }
  
  HmdMatrix34_t BaseSystem::GetSeatedZeroPoseToStandingAbsoluteTrackingPose()
+diff --git a/OpenOVR/steamvr_abi.h b/OpenOVR/steamvr_abi.h
+index 2583eeb..af323e2 100644
+--- a/OpenOVR/steamvr_abi.h
++++ b/OpenOVR/steamvr_abi.h
+@@ -15,6 +15,9 @@ VR_INTERFACE void* VR_CALLTYPE VR_GetGenericInterface(const char* pchInterfaceVe
+ /** Returns a token that represents whether the VR interface handles need to be reloaded */
+ VR_INTERFACE uint32_t VR_CALLTYPE VR_GetInitToken();
+ 
++// Imported by Unity's OpenVR XR plugin (XRSDKOpenVR.dll), which fails to load without it
++VR_INTERFACE void* VR_CALLTYPE VRHeadsetView();
++
+ // Missing from the openvr.h header
+ VR_INTERFACE char* VR_GetStringForHmdError(int err);
+ 

@@ -28,7 +28,7 @@ Then rebuild the launcher and run `tools\test.ps1`. Everything is local; nothing
    ```
    git apply <path to opencomposite.patch>
    ```
-   The patch edits six files: `GetFrameTimeRemaining` returns a fixed value instead of aborting; action names that differ only by a space or underscore are matched; empty default binding files are skipped; head-locked overlays follow the head; the standing origin is centred on the player once tracking settles and again after a system recentre (optional forward shift read from `%APPDATA%\VdxrLauncher\recenter-forward.txt`); and a missing `#include <chrono>` is added so it compiles with current Visual Studio.
+   The patch edits eight files: `VRHeadsetView` is exported (Unity's OpenVR XR plugin will not load without it); `GetFrameTimeRemaining` returns a fixed value instead of aborting; action names that differ only by a space or underscore are matched; empty default binding files are skipped; head-locked overlays follow the head; the standing origin is centred on the player once tracking settles and again after a system recentre (optional forward shift read from `%APPDATA%\VdxrLauncher\recenter-forward.txt`); and a missing `#include <chrono>` is added so it compiles with current Visual Studio.
 
 3. **Install the required tools**: Visual Studio with the Desktop development with C++ workload and the optional component "C++ ATL for latest build tools" (`Microsoft.VisualStudio.Component.VC.ATL`), CMake and Ninja (both ship with Visual Studio), and 7-Zip.
 

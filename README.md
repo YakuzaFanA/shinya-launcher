@@ -2,7 +2,7 @@
 
 > **Early project. Expect bugs.** It has only been tried on one PC with one headset (Quest 3S over Virtual Desktop), and only a few games have been checked in a headset. Back up your game folders before using it. Offline, single-player games only.
 
-A small Windows app that starts VR games on Virtual Desktop's own runtime, so SteamVR does not have to run. On an 8 GB graphics card, idle SteamVR was measured at about 1.7 GB of video memory and 1.2 GB of RAM (one PC, one measurement). In The Walking Dead: Saints & Sinners at the main menu, total video memory in use was about 1.4 GB lower than through SteamVR (two runs each way, one PC, not measured in gameplay). The app and its files still use the code name VDXR Launcher.
+A small Windows app that starts PC VR games on Virtual Desktop without SteamVR. It isn't just one runtime: OpenXR games use Virtual Desktop's OpenXR runtime (VDXR), Oculus games use Virtual Desktop's Oculus runtime, and OpenVR-only games use OpenComposite on top of VDXR. On an 8 GB graphics card, idle SteamVR was measured at about 1.7 GB of video memory and 1.2 GB of RAM (one PC, one measurement). In The Walking Dead: Saints & Sinners at the main menu, total video memory in use was about 1.4 GB lower than through SteamVR (two runs each way, one PC, not measured in gameplay). The app and its files still use the code name VDXR Launcher.
 
 This isn't a new idea. People already run OpenVR games through OpenComposite on Virtual Desktop's runtime, and OpenComposite and Virtual Desktop do the heavy lifting. I just wanted it to be simpler: pick a game, press launch, and the app works out how to start it and puts the game's files back afterwards.
 

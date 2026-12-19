@@ -1,8 +1,8 @@
-# VDXR Launcher
+# Shinya Launcher
 
 > **Early project. Expect bugs.** It has only been tried on one PC with one headset (Quest 3S over Virtual Desktop), and only a few games have been checked in a headset. Back up your game folders before using it. Offline, single-player games only.
 
-A small Windows app that starts VR games on Virtual Desktop's own runtime, so SteamVR does not have to run. On an 8 GB graphics card, idle SteamVR was measured at about 1.7 GB of video memory and 1.2 GB of RAM (one PC, one measurement). How much a game actually saves has not been measured yet.
+A small Windows app that starts VR games on Virtual Desktop's own runtime, so SteamVR does not have to run. On an 8 GB graphics card, idle SteamVR was measured at about 1.7 GB of video memory and 1.2 GB of RAM (one PC, one measurement). In The Walking Dead: Saints & Sinners at the main menu, total video memory in use was about 1.4 GB lower than through SteamVR (two runs each way, one PC, not measured in gameplay). The app and its files still use the code name VDXR Launcher.
 
 ## How it starts a game
 

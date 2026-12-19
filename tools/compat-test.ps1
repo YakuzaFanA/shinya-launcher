@@ -19,7 +19,7 @@
 [CmdletBinding()]
 param(
     [string]$Exe, [string]$Label, [ValidateSet('vdxr', 'steamvr')][string]$Mode = 'vdxr',
-    [string]$GameArgs = '', [string]$Condition = '', [switch]$DryRun, [switch]$AutoClose, [switch]$Force,
+    [string]$GameArgs = '', [string]$Condition = '', [switch]$DryRun, [switch]$AutoClose, [switch]$Force, [switch]$Idle,
     [int]$SampleDelaySec = 60, [int]$SampleCount = 3, [int]$SampleGapSec = 5,
     [int]$AppearTimeoutSec = 120, [int]$MaxPlaySec = 900,
     [string]$Amend, [ValidateSet('ok', 'partial', 'bad', 'na', 'unknown')][string]$Tracking, [ValidateSet('ok', 'partial', 'bad', 'na', 'unknown')][string]$Bindings, [string]$Notes,
@@ -119,19 +119,23 @@ if ($Report) {
 }
 
 # ---------- run ----------
-if (-not $Exe -or -not $Label) { Write-Output 'Usage: -Exe <game exe> -Label <name>   (or -Amend, or -Report). See the header of this script.'; exit 2 }
-if (-not (Test-Path -LiteralPath $Exe -PathType Leaf)) { Write-Output "Game exe not found: $Exe"; exit 2 }
-$Exe = (Resolve-Path -LiteralPath $Exe).ProviderPath
-# The game's folder, as the launcher sees it (GameDir in Program.cs): the Steam game folder when under steamapps\common, else the exe's folder.
-$sm = [regex]::Match($Exe, '^(?<root>.*\\steamapps\\common\\[^\\]+)\\', 'IgnoreCase')
-$gameDir = if ($sm.Success) { $sm.Groups['root'].Value } else { Split-Path $Exe }
+# -Idle measures SteamVR by itself, with no game: the same baseline and samples, so it compares with the game runs.
+if ($Idle) { $Mode = 'steamvr'; if (-not $Label) { $Label = 'SteamVR alone' }; $gameDir = 'Z:\no-game-in-an-idle-run' }
+else {
+    if (-not $Exe -or -not $Label) { Write-Output 'Usage: -Exe <game exe> -Label <name>   (or -Idle, -Amend, or -Report). See the header of this script.'; exit 2 }
+    if (-not (Test-Path -LiteralPath $Exe -PathType Leaf)) { Write-Output "Game exe not found: $Exe"; exit 2 }
+    $Exe = (Resolve-Path -LiteralPath $Exe).ProviderPath
+    # The game's folder, as the launcher sees it (GameDir in Program.cs): the Steam game folder when under steamapps\common, else the exe's folder.
+    $sm = [regex]::Match($Exe, '^(?<root>.*\\steamapps\\common\\[^\\]+)\\', 'IgnoreCase')
+    $gameDir = if ($sm.Success) { $sm.Groups['root'].Value } else { Split-Path $Exe }
+}
 $started = Get-Date
 $runId = '{0}-{1}-{2}' -f $started.ToString('yyyyMMdd-HHmmss'), ($Label -replace '[^A-Za-z0-9]+', '-').Trim('-'), $Mode
 $recPath = Join-Path $ResultsDir "$runId.json"
 $rec = [ordered]@{ runId = $runId; label = $Label; mode = $Mode; started = $started.ToString('s'); condition = $Condition; status = 'new'; tracking = 'unknown'; bindings = 'unknown'; notes = '' }
 
 # Walk a folder without following junctions or links, like the launcher does.
-function Get-Tree([string]$root, [int]$maxDepth = 6) {
+function Get-Tree([string]$root, [int]$maxDepth = 12) {
     $out = New-Object 'System.Collections.Generic.List[IO.FileSystemInfo]'
     function Step($d, $depth) {
         try { $items = $d.GetFileSystemInfos() } catch { return }
@@ -145,6 +149,7 @@ function Get-Tree([string]$root, [int]$maxDepth = 6) {
     $out
 }
 
+if (-not $Idle) {
 # 1. Anti-cheat first. The pattern is read from Program.cs so the launcher and this script cannot disagree.
 $src = Get-Content (Join-Path $PSScriptRoot '..\Program.cs') -Raw
 $m = [regex]::Match($src, 'var antiCheat = new Regex\(@"([^"]+)"')
@@ -182,6 +187,7 @@ function Get-DllState { Get-Tree $gameDir | Where-Object { $_.Name -ieq 'openvr_
 function Get-Leftovers { @(Get-Tree $gameDir | Where-Object { $_.Name -like '*.vdxr-bak' -or $_.Name -like '*.vdxr-tmp' } | ForEach-Object { $_.Name }) }
 $dllBefore = @(Get-DllState)
 $rec.dllBefore = $dllBefore
+}
 
 # Fingerprint: runs that differ here are not comparable.
 $gpu = Get-CimInstance Win32_VideoController | Where-Object { $_.Name -notmatch 'Virtual|StarDesk|Basic' } | Select-Object -First 1
@@ -189,24 +195,24 @@ $vram = $null; try { $vram = [int]((& nvidia-smi --query-gpu=memory.total --form
 $streamer = 'C:\Program Files\Virtual Desktop Streamer\VirtualDesktop.Streamer.exe'
 $rec.env = [ordered]@{
     gpu = $gpu.Name; driver = $gpu.DriverVersion; vramTotalMB = $vram; windows = [Environment]::OSVersion.Version.ToString()
-    launcher = $(if (Test-Path $Launcher) { (Get-FileHash $Launcher -Algorithm SHA256).Hash.Substring(0, 12) })
+    launcher = $(if (-not $Idle -and (Test-Path $Launcher)) { (Get-FileHash $Launcher -Algorithm SHA256).Hash.Substring(0, 12) })
     virtualDesktop = $(if (Test-Path $streamer) { (Get-Item $streamer).VersionInfo.FileVersion })
 }
-if ($DryRun) {
+if ($DryRun -and -not $Idle) {
     $rec.status = 'dry-run'; Save-Json $rec $recPath
     Write-Output ("DRY RUN {0}: {1}-bit, route {2}, anti-cheat markers: none, openvr_api.dll files: {3}. Nothing launched. Record: {4}" -f $Label, $rec.arch, $rec.route, $dllBefore.Count, $runId)
     exit 0
 }
-if ($rec.arch -eq 0) { $rec.status = 'not-a-pe'; Save-Json $rec $recPath; Write-Output 'Not a Windows program (no PE header).'; exit 2 }
+if (-not $Idle -and $rec.arch -eq 0) { $rec.status = 'not-a-pe'; Save-Json $rec $recPath; Write-Output 'Not a Windows program (no PE header).'; exit 2 }
 
 # 4. GPU memory helpers.
 $vrStack = '^(vrserver|vrcompositor|vrmonitor|vrdashboard|vrwebhelper|vrstartup)$'
 function Get-GameProcs { $pre = $gameDir.TrimEnd('\') + '\'; @(Get-Process | Where-Object { $_.Path -and $_.Path.StartsWith($pre, 'OrdinalIgnoreCase') -and $_.Name -notmatch 'crash|unins|setup|redist|install|report|helper|updater' }) }
 function Get-GpuSnapshot {
-    $ad = (Get-Counter '\GPU Adapter Memory(*)\Dedicated Usage').CounterSamples | Sort-Object CookedValue -Descending | Select-Object -First 1
+    $ad = (Get-Counter '\GPU Adapter Memory(*)\Dedicated Usage' -ErrorAction SilentlyContinue).CounterSamples | Sort-Object CookedValue -Descending | Select-Object -First 1
     $luid = [regex]::Match($ad.InstanceName, 'luid_0x[0-9a-fA-F]+_0x[0-9a-fA-F]+').Value
     $per = @{}
-    foreach ($s in (Get-Counter '\GPU Process Memory(*)\Dedicated Usage').CounterSamples) {
+    foreach ($s in (Get-Counter '\GPU Process Memory(*)\Dedicated Usage' -ErrorAction SilentlyContinue).CounterSamples) {
         if ($s.InstanceName -notlike "*$luid*") { continue }
         $pm = [regex]::Match($s.InstanceName, 'pid_(\d+)_'); if (-not $pm.Success) { continue }
         $id = [int]$pm.Groups[1].Value; $per[$id] = [double]$per[$id] + $s.CookedValue
@@ -223,7 +229,7 @@ function Get-CpuSeconds($groups) { $t = @{}; foreach ($id in $groups.Keys) { try
 # 3D engine use per process on the busiest adapter (what a game and a VR compositor draw with), as % of the GPU.
 function Get-GpuEngine3D($luid) {
     $per = @{}
-    foreach ($s in (Get-Counter '\GPU Engine(*)\Utilization Percentage').CounterSamples) {
+    foreach ($s in (Get-Counter '\GPU Engine(*)\Utilization Percentage' -ErrorAction SilentlyContinue).CounterSamples) {
         if ($s.InstanceName -notlike "*$luid*" -or $s.InstanceName -notlike '*engtype_3D*') { continue }
         $pm = [regex]::Match($s.InstanceName, 'pid_(\d+)_'); if (-not $pm.Success) { continue }
         $per[[int]$pm.Groups[1].Value] = [double]$per[[int]$pm.Groups[1].Value] + $s.CookedValue
@@ -269,6 +275,26 @@ $baselineMB = Get-Median ($base | ForEach-Object { $_.adapter })
 $baselineRamMB = Get-Median ($base | ForEach-Object { $_.ramUsedMB })
 Write-Output ("Baseline: adapter memory {0} MB, system RAM in use {1} MB. Heaviest GPU users: {2}" -f $baselineMB, $baselineRamMB, ($baseTop -join '; '))
 
+if ($Idle) {
+    Write-Output "Now start SteamVR by hand, no game. Waiting up to $AppearTimeoutSec s for it..."
+    $t0 = Get-Date
+    while (-not (Get-Process vrcompositor -ea 0) -and ((Get-Date) - $t0).TotalSeconds -lt $AppearTimeoutSec) { Start-Sleep -Milliseconds 500 }
+    if (-not (Get-Process vrcompositor -ea 0)) { Write-Output 'SteamVR did not start in time. Nothing recorded.'; exit 5 }
+    Write-Output "SteamVR is up. Leave it alone; measuring in $SampleDelaySec s..."
+    Start-Sleep -Seconds $SampleDelaySec
+    $sr = Get-Sample $SampleCount $SampleGapSec; $s = $sr.items
+    if (-not (Get-Process vrcompositor -ea 0)) { Write-Output 'SteamVR closed while measuring. Nothing recorded.'; exit 5 }
+    function Med($f) { Get-Median ($s | ForEach-Object { $_.$f }) }
+    $rec.arch = 64; $rec.route = 'steamvr'; $rec.status = 'ran'; $rec.tracking = 'na'; $rec.bindings = 'na'; $rec.dllRestored = 'n/a'; $rec.routeVerified = $true
+    $rec.ram = [ordered]@{ baselineUsedMB = $baselineRamMB; usedMB = Med 'ramUsedMB'; deltaMB = [math]::Round((Med 'ramUsedMB') - $baselineRamMB, 0); groupsMB = [math]::Round((Med 'wsSteamvr') + (Med 'wsVd'), 0); workingSetMB = [ordered]@{ steamvr = Med 'wsSteamvr'; virtualDesktop = Med 'wsVd' } }
+    $rec.cpu = [ordered]@{ steamvrPct = [math]::Round($sr.cpu.steamvr, 1); virtualDesktopPct = [math]::Round($sr.cpu.vd, 1); vrAndGamePct = [math]::Round($sr.cpu.steamvr + $sr.cpu.vd, 1); windowSec = $sr.cpuWindowSec; cores = $sr.cores }
+    $rec.gpuUtil = [ordered]@{ steamvrPct = Med 'gpu3dSteamvr'; virtualDesktopPct = Med 'gpu3dVd'; vrAndGamePct = [math]::Round((Med 'gpu3dSteamvr') + (Med 'gpu3dVd'), 1) }
+    $rec.vram = [ordered]@{ baselineAdapterMB = $baselineMB; baselineHeaviest = $baseTop; sampleAdapterMB = Get-Median ($s | ForEach-Object { $_.adapter }); adapterDeltaMB = [math]::Round((Get-Median ($s | ForEach-Object { $_.adapter })) - $baselineMB, 1); steamvrMB = Med 'steamvr'; virtualDesktopMB = Med 'vd'; groupsMB = [math]::Round((Med 'steamvr') + (Med 'vd'), 1); samples = $SampleCount; sampleDelaySec = $SampleDelaySec }
+    Save-Json $rec $recPath
+    Write-Output ("SteamVR alone: GPU memory +{0} MB total ({1} MB in SteamVR processes), RAM +{2} MB ({3} MB in SteamVR processes). Record: {4}" -f $rec.vram.adapterDeltaMB, (Med 'steamvr'), $rec.ram.deltaMB, (Med 'wsSteamvr'), $runId)
+    exit 0
+}
+
 # 6. Launch (vdxr) or wait for a hand start (steamvr).
 $launcherRun = $null
 if ($Mode -eq 'vdxr') {
@@ -290,6 +316,7 @@ if ($game.Count) {
     if ($rec.status -eq 'ran') {
         $sr = Get-Sample $SampleCount $SampleGapSec
         $s = $sr.items
+        if (-not (Get-GameProcs).Count) { $rec.status = 'closed-while-measuring' } # not a valid run
         function Med($f) { Get-Median ($s | ForEach-Object { $_.$f }) }
         # RAM: system RAM in use minus the quiet baseline is the headline; working set and private bytes split it by group.
         $rec.ram = [ordered]@{

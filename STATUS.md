@@ -54,14 +54,33 @@ If a game closes right away, the change is undone and the next route is tried. G
 - Nothing public was found that combines all three routes with per-process runtime selection, retry, and a reversible hash-checked swap. This is "not found", not proof.
 - Gemini's claim that `VirtualDesktop.Streamer.exe "<game.exe>"` makes Virtual Desktop do the injection itself is **unverified**. If true it is safer than loading the injector ourselves.
 
+## Headset results (2026-12-18)
+
+One PC, 8 GB graphics card, Quest 3S over Virtual Desktop 1.34.25. Two runs each way, main menu only, 60 s after the game appeared.
+
+**SteamVR on its own, idle:** about 1.9 GB of extra GPU memory (1.7 to 1.8 GB in its own processes) and about 1.3 GB of RAM in its processes.
+
+**The Walking Dead: Saints & Sinners** (Oculus route, no files changed):
+
+| | Via SteamVR | Through the launcher | Saved |
+|---|---|---|---|
+| Total GPU memory in use | about 4.7 GB | about 3.3 GB | about 1.4 GB |
+| GPU memory, game + VR processes | 4,364 MB | 2,466 MB | 1,898 MB |
+| RAM, game + VR processes | 4,167 MB | 2,808 MB | 1,359 MB |
+| CPU | 7.5 to 8.2% | 5.4 to 5.5% | lower |
+| GPU load | 36 to 41% | 41 to 44% | no clear gain |
+
+Through the launcher: SteamVR never started, Virtual Desktop's injector was loaded, the game files were unchanged, and picture, tracking, height and controls were fine in both runs.
+
+Quote the 1.4 GB figure: the per-process counters can overcount. Limits: one game, main menu only, not gameplay. Steam was open before the SteamVR runs and closed before the launcher runs (the launcher starts it again before the samples).
+
 ## Not tested yet (needs the headset on and connected)
 
-- Every route with a real game: Saints & Sinners, Help Wanted, Waltz of the Wizard, The Lab (folder scope), Aircar (Oculus route), Sister Location VR (OpenComposite), Google Earth VR.
+- The other routes and games: the DLL swap (Google Earth VR, Sister Location VR), native OpenXR (Open Brush, not installed yet), Help Wanted, Waltz of the Wizard, The Lab (folder scope), Aircar.
 - The retry with a real Steam handoff, and its 20-second rule.
 - The 32-bit OpenComposite build in a real game.
-- Injector loading into a real game and the route-loaded check.
 - The window's launch button and its title updates.
-- Memory savings versus SteamVR (use the harness: two runs each way, same scene).
+- Memory savings in gameplay and in other games.
 
 ## Open work
 

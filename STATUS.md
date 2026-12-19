@@ -74,9 +74,21 @@ Through the launcher: SteamVR never started, Virtual Desktop's injector was load
 
 Quote the 1.4 GB figure: the per-process counters can overcount. Limits: one game, main menu only, not gameplay. Steam was open before the SteamVR runs and closed before the launcher runs (the launcher starts it again before the samples).
 
+**Google Earth VR** (OpenComposite route, DLL swap), one run each way, so provisional:
+
+| | Via SteamVR | Through the launcher | Saved |
+|---|---|---|---|
+| Total GPU memory added | 2,647 MB | 1,563 MB | about 1.1 GB |
+| RAM, game + VR processes | 4,794 MB | 3,385 MB | 1,409 MB |
+
+The swap worked, the game loaded our DLL, SteamVR never started, and the original DLL was back afterwards (same fingerprint, no leftovers). Picture and tracking were fine. Left and right hands are swapped, but also through SteamVR, so the swap is not the cause. Through the launcher the game's process kept running after its window closed and had to be stopped by hand; this did not happen through SteamVR. One run each, cause unknown.
+
+**Open Brush** (OpenXR direct to VDXR), one launcher run, no SteamVR comparison: Virtual Desktop's OpenXR runtime loaded, SteamVR never started, no files changed, picture, tracking and controls fine. It added about 1.7 GB of GPU memory.
+
 ## Not tested yet (needs the headset on and connected)
 
-- The other routes and games: the DLL swap (Google Earth VR, Sister Location VR), native OpenXR (Open Brush, not installed yet), Help Wanted, Waltz of the Wizard, The Lab (folder scope), Aircar.
+- Second runs for Google Earth VR (both ways) and a repeat check of its hang on close; an Open Brush SteamVR comparison.
+- Other games: Sister Location VR, Help Wanted, Waltz of the Wizard, The Lab (folder scope), Aircar.
 - The retry with a real Steam handoff, and its 20-second rule.
 - The 32-bit OpenComposite build in a real game.
 - The window's launch button and its title updates.

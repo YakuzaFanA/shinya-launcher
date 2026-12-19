@@ -38,7 +38,9 @@ T LoadJson<T>(string path) where T : new()
     try { return File.Exists(path) ? JsonSerializer.Deserialize<T>(File.ReadAllText(path)) ?? new T() : new T(); }
     catch { File.Move(path, path + ".bad", true); return new T(); }
 }
-void WriteAtomic(string path, string text) { File.WriteAllText(path + ".tmp", text); File.Move(path + ".tmp", path, true); }
+// Flushed to the disk before the rename that follows, so a power cut cannot leave an empty backup or recovery record.
+void WriteFlushed(string path, byte[] bytes) { using var f = File.Create(path); f.Write(bytes); f.Flush(true); }
+void WriteAtomic(string path, string text) { WriteFlushed(path + ".tmp", System.Text.Encoding.UTF8.GetBytes(text)); File.Move(path + ".tmp", path, true); }
 
 // Never follow junctions or symlinks: a link planted in a game folder must not redirect the DLL swap (or a scan) elsewhere.
 var walk = new EnumerationOptions { RecurseSubdirectories = true, MaxRecursionDepth = 6, IgnoreInaccessible = true, AttributesToSkip = FileAttributes.ReparsePoint };
@@ -112,8 +114,15 @@ Journal? ReadJournal(string exe)
 {
     var path = Pending(exe);
     if (!File.Exists(path)) return null;
-    try { return JsonSerializer.Deserialize<Journal>(File.ReadAllText(path)) ?? throw new JsonException(); }
-    catch (JsonException) { throw new IOException("The recovery record is unreadable, so nothing was changed: " + path); }
+    try { return JsonSerializer.Deserialize<Journal>(File.ReadAllText(path)) is { Changes: not null } j ? j : throw new JsonException(); }
+    catch (JsonException)
+    {
+        // With no saved original in the game folder there is nothing to undo: keep the damaged record aside and carry on.
+        if (!GameDlls(exe).Any(d => File.Exists(d + Bak))) { File.Move(path, path + ".bad", true); return null; }
+        throw new IOException("The recovery record is damaged, so nothing was changed. The game's own file is saved next to openvr_api.dll as openvr_api.dll" + Bak +
+            ". If the game has not updated since, rename it back to openvr_api.dll. If it has updated, do not rename it: verify the game's files in Steam and delete the " + Bak +
+            " file. Do this for every copy, then try again. Record: " + path);
+    }
 }
 
 // Swap each 64-bit or 32-bit openvr_api.dll for OpenComposite's build of the same bitness, keeping the original beside it. Safe to repeat.
@@ -162,13 +171,13 @@ void ApplyOcLocked(string exe)
         // Write the bytes read above, not a second read of the file, and replace in one step.
         if (!IsOc(cur))
         {
-            File.WriteAllBytes(dll + Bak + "-tmp", cur);
+            WriteFlushed(dll + Bak + "-tmp", cur);
             File.Move(dll + Bak + "-tmp", dll + Bak, true);
         }
         var tmp = dll + ".vdxr-tmp"; // write beside it, then replace in one step, so a crash never leaves a half-written DLL
         try
         {
-            File.WriteAllBytes(tmp, ocBytes); // the bytes that were hashed, not a second read of the file
+            WriteFlushed(tmp, ocBytes); // the bytes that were hashed, not a second read of the file
             File.Move(tmp, dll, true);
         }
         finally { File.Delete(tmp); } // gone after a good swap; removed if the swap failed
@@ -275,13 +284,17 @@ const string VdInjector = @"C:\Program Files\Virtual Desktop Streamer\VirtualDes
 
 // Online games are never touched: loading a DLL into a game with anti-cheat can get the player banned.
 // shortcut: name-based and only the game's own folder, so an anti-cheat that is named differently or sits above it is missed.
-var antiCheat = new Regex(@"^(EasyAntiCheat|BattlEye|BEService|BEClient|BEDaisy|PnkBstr|npgg|xigncode|vgc\b|vgk|FACEIT|Ricochet|VRChat)", RegexOptions.IgnoreCase);
+var antiCheat = new Regex(@"^(EasyAntiCheat|BattlEye|BEService|BEClient|BEDaisy|PnkBstr|npgg|xigncode|vgc\b|vgk|FACEIT|Ricochet|VRChat|start_protected_game)", RegexOptions.IgnoreCase);
 var protectionScan = new EnumerationOptions
 {
     RecurseSubdirectories = true, IgnoreInaccessible = false, AttributesToSkip = FileAttributes.ReparsePoint
 };
-bool HasAntiCheat(string dir) => Directory.EnumerateFileSystemEntries(dir, "*", protectionScan)
-    .Any(f => antiCheat.IsMatch(Path.GetFileName(f)));
+bool HasAntiCheat(string dir)
+{
+    // A folder that cannot be read cannot be cleared, so the game is left alone.
+    try { return Directory.EnumerateFileSystemEntries(dir, "*", protectionScan).Any(f => antiCheat.IsMatch(Path.GetFileName(f))); }
+    catch (UnauthorizedAccessException e) { throw new InvalidOperationException("The game folder could not be checked for anti-cheat, so it was left untouched. " + e.Message); }
+}
 void RequireSafeFolder(string exe)
 {
     if (HasAntiCheat(GameDir(exe)))

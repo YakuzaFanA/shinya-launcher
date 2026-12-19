@@ -995,6 +995,65 @@ try {
         $failures.Add($_.Exception.Message)
     }
     Write-CaseResult -Name 'recovery-journal-is-written-verified-and-removed-and-a-tampered-backup-is-never-restored' -Failures $failures.ToArray()
+    # 26. EAC's own game starter counts as anti-cheat
+    $failures = New-Object 'System.Collections.Generic.List[string]'
+    try {
+        $dir = Join-Path $tempRoot 'case26-start-protected'
+        $null = New-Item -ItemType Directory -Path $dir -Force
+        $gameExe = Join-Path $dir 'G.exe'; $dllPath = Join-Path $dir 'openvr_api.dll'
+        Copy-Item -LiteralPath $srcExe -Destination $gameExe
+        Copy-Item -LiteralPath $srcExe -Destination (Join-Path $dir 'start_protected_game.exe')
+        Copy-Item -LiteralPath $srcVersionDll -Destination $dllPath
+        $r = Invoke-Launcher -ExePath $exeFullPath -CliArgs @('--launch', '--oc', ('"{0}"' -f $gameExe))
+        if ($r.ExitCode -ne 1 -or $r.StdErr -notmatch 'Anti-cheat detected') { $failures.Add("not blocked: $($r.ExitCode) $($r.StdErr)") }
+        if ((Get-FileSha256 $dllPath) -ne $origDllHash) { $failures.Add('DLL changed') }
+    } catch { $failures.Add($_.Exception.Message) }
+    Write-CaseResult -Name 'start-protected-game-counts-as-anticheat' -Failures $failures.ToArray()
+
+    # 27. A folder that cannot be read cannot be checked for anti-cheat: say so, change nothing
+    $failures = New-Object 'System.Collections.Generic.List[string]'
+    $dir = Join-Path $tempRoot 'case27-unreadable'; $locked = Join-Path $dir 'locked'
+    $me = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+    try {
+        $null = New-Item -ItemType Directory -Path $locked -Force
+        $gameExe = Join-Path $dir 'G.exe'; $dllPath = Join-Path $dir 'openvr_api.dll'
+        Copy-Item -LiteralPath $srcExe -Destination $gameExe
+        Copy-Item -LiteralPath $srcVersionDll -Destination $dllPath
+        $null = & icacls $locked /deny "${me}:(RD)"
+        $r = Invoke-Launcher -ExePath $exeFullPath -CliArgs @('--launch', '--oc', ('"{0}"' -f $gameExe))
+        if ($r.ExitCode -ne 1 -or $r.StdErr -notmatch 'could not be checked for anti-cheat') { $failures.Add("unclear result: $($r.ExitCode) $($r.StdErr)") }
+        if ((Get-FileSha256 $dllPath) -ne $origDllHash) { $failures.Add('DLL changed') }
+    } catch { $failures.Add($_.Exception.Message) }
+    finally { $null = & icacls $locked /remove:d $me }
+    Write-CaseResult -Name 'unreadable-folder-is-left-alone-with-a-clear-message' -Failures $failures.ToArray()
+
+    # 28. A damaged recovery record: blocks while a saved original exists, is set aside when there is nothing to undo
+    $failures = New-Object 'System.Collections.Generic.List[string]'
+    $rec = $null
+    try {
+        $dir = Join-Path $tempRoot 'case28-damaged'
+        $null = New-Item -ItemType Directory -Path $dir -Force
+        $gameExe = Join-Path $dir 'G.exe'; $dllPath = Join-Path $dir 'openvr_api.dll'; $bakPath = "$dllPath.vdxr-bak"
+        Copy-Item -LiteralPath $srcExe -Destination $gameExe
+        Copy-Item -LiteralPath $srcVersionDll -Destination $dllPath
+        $q = '"{0}"' -f $gameExe
+        $stateDir = Join-Path ([Environment]::GetFolderPath('ApplicationData')) 'VdxrLauncher\state'
+        $null = Invoke-Launcher -ExePath $exeFullPath -CliArgs @('--launch', '--oc', $q) -WaitAfterSeconds 1
+        $rec = @(Get-ChildItem -LiteralPath $stateDir -Filter '*.pending' | Where-Object { (Get-Content -LiteralPath $_.FullName -Raw) -like '*case28-damaged*' })[0].FullName
+        $swapped = Get-FileSha256 $dllPath
+        foreach ($bad in 'not json', '{}') {
+            [System.IO.File]::WriteAllText($rec, $bad)
+            $r = Invoke-Launcher -ExePath $exeFullPath -CliArgs @('--restore', $q)
+            if ($r.ExitCode -ne 1 -or $r.StdErr -notmatch 'vdxr-bak') { $failures.Add("'$bad' with a backup: $($r.ExitCode) $($r.StdErr)") }
+            if ((Get-FileSha256 $dllPath) -ne $swapped -or -not (Test-Path -LiteralPath $bakPath)) { $failures.Add("'$bad': files changed") }
+        }
+        Move-Item -LiteralPath $bakPath -Destination $dllPath -Force   # the user put the original back by hand
+        $r = Invoke-Launcher -ExePath $exeFullPath -CliArgs @('--restore', $q)
+        if ($r.ExitCode -ne 0) { $failures.Add("nothing to undo, still refused: $($r.StdErr)") }
+        if (-not (Test-Path -LiteralPath "$rec.bad")) { $failures.Add('damaged record was not kept aside') }
+    } catch { $failures.Add($_.Exception.Message) }
+    finally { if ($rec) { Remove-Item -LiteralPath $rec, "$rec.bad" -Force -ErrorAction SilentlyContinue } }   # never leave a damaged record behind
+    Write-CaseResult -Name 'damaged-recovery-record' -Failures $failures.ToArray()
 } finally {
     foreach ($junction in $createdJunctions) {
         if (Test-Path -LiteralPath $junction) {

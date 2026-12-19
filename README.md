@@ -26,31 +26,22 @@ If a game closes right away, the launcher puts everything back and tries the nex
 
 ## Not done yet
 
-In-headset testing of most games, a per-game memory of the route that worked, and a proper memory comparison against SteamVR.
+In-headset testing of most games, a per-game memory of the route that worked, and memory comparisons beyond one game at the main menu.
 
 ## Requirements
 
 Windows 11, Virtual Desktop Streamer installed, a Quest headset connected through Virtual Desktop.
 
-## Build
+## Download
 
-**Easy way:** after installing the tools below, run `powershell -File tools\setup.ps1`. It does all five steps. It downloads OpenComposite's source from gitlab.com and a 1.9 MB Vulkan archive from znix.xyz (checked against a pinned hash), and prints each download first. `-CheckOnly` only checks your tools.
+Get `ShinyaLauncher-v0.1-win64.zip` from [Releases](https://github.com/YakuzaFanA/shinya-launcher/releases), unzip the whole folder and run `VdxrLauncher.exe`. It isn't code signed, so Windows may warn you.
 
-You build everything yourself. You need Windows 11, the [.NET 10 SDK](https://dotnet.microsoft.com/download), Visual Studio with the "Desktop development with C++" workload (plus the ATL component), Git, 7-Zip, and Virtual Desktop Streamer.
-
-1. Clone OpenComposite and check out the commit the patch is for. Add its Vulkan libraries. Steps 1, 3 and 4 in [BUILD.md](BUILD.md).
-2. From this folder, build both OpenComposite DLLs and pin their hashes:
-   `powershell -File tools\build-opencomposite.ps1 -Source C:\path\to\OpenOVR`
-3. Build the launcher: `dotnet publish -c Release -o out`
-4. Test it. This only starts fake games, never a real one: `powershell -File tools\test.ps1 -Exe .\out\VdxrLauncher.exe`
-5. Run `out\VdxrLauncher.exe`.
-
-Do step 2 before step 3, because the launcher refuses any OpenComposite DLL whose hash it does not know.
+Rather build it yourself? See [BUILD.md](BUILD.md).
 
 ## Credits and licenses
 
 - The launcher is MIT-licensed (see `LICENSE`).
 - The full GPLv3 text is in `LICENSE-GPL-3.0.txt`.
-- OpenComposite is GPLv3. `opencomposite.patch` is a modification of it and is GPLv3 too. No built OpenComposite DLL is included: you build your own (see BUILD.md). If you pass on a built DLL, you must also offer its source and this patch.
+- OpenComposite is GPLv3. `opencomposite.patch` is a modification of it and is GPLv3 too. The release download includes my built, modified DLLs; their matching source is attached to the same release. If you pass on a built DLL, you must also offer its source and this patch.
 - App icon: Phosphor Icons "virtual-reality" (MIT), see `assets/LICENSE-phosphor.txt`.
 - Not affiliated with Virtual Desktop, Valve or Meta.

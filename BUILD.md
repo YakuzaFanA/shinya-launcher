@@ -1,6 +1,21 @@
 # Building the Bundled OpenComposite DLL
 
-This launcher bundles a patched build of [OpenComposite](https://gitlab.com/znixian/OpenOVR), an open-source project that translates SteamVR/OpenVR calls to OpenXR. The built DLL is not stored in git. Instead, this repo includes `opencomposite.patch` (two small edits) so anyone can rebuild it from source.
+## Short version
+
+**Easy way:** after installing the tools below, run `powershell -File tools\setup.ps1`. It does all five steps. It downloads OpenComposite's source from gitlab.com and a 1.9 MB Vulkan archive from znix.xyz (checked against a pinned hash), and prints each download first. `-CheckOnly` only checks your tools.
+
+You build everything yourself. You need Windows 11, the [.NET 10 SDK](https://dotnet.microsoft.com/download), Visual Studio with the "Desktop development with C++" workload (plus the ATL component), Git, 7-Zip, and Virtual Desktop Streamer.
+
+1. Clone OpenComposite and check out the commit the patch is for. Add its Vulkan libraries. Steps 1, 3 and 4 below.
+2. From this folder, build both OpenComposite DLLs and pin their hashes:
+   `powershell -File tools\build-opencomposite.ps1 -Source C:\path\to\OpenOVR`
+3. Build the launcher: `dotnet publish -c Release -o out`
+4. Test it. This only starts fake games, never a real one: `powershell -File tools\test.ps1 -Exe .\out\VdxrLauncher.exe`
+5. Run `out\VdxrLauncher.exe`.
+
+Do step 2 before step 3, because the launcher refuses any OpenComposite DLL whose hash it does not know.
+
+This launcher bundles a patched build of [OpenComposite](https://gitlab.com/znixian/OpenOVR), an open-source project that translates SteamVR/OpenVR calls to OpenXR. The built DLL is not stored in git. Instead, this repo includes `opencomposite.patch` so anyone can rebuild it from source.
 
 The launcher needs two builds: 64-bit for 64-bit games and 32-bit for 32-bit games. Both come from the same patched source.
 

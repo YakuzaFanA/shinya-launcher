@@ -87,6 +87,27 @@ The swap worked, the game loaded our DLL, SteamVR never started, and the origina
 
 **Sister Location VR** (fan game, Unity with the OpenVR plugin, DLL swap): at first the game stayed open with no window, because Unity's `XRSDKOpenVR.dll` imports `VRHeadsetView` from `openvr_api.dll` and our OpenComposite build did not export it. The patch now exports it (both 64 and 32-bit). After that: Virtual Desktop's runtime loaded, SteamVR never started, picture, height and controls were fine, and the original DLL came back. Only tried with this one game.
 
+## Random games (2026-12-19)
+
+Picked without regard to the launcher, all from itch.io, headset check by eye. No memory numbers.
+
+| Game | Kind | Route | Result |
+|---|---|---|---|
+| FlickBlocks | Unity, OpenXR | direct | worked |
+| Physics Playground | Unity, Oculus + OpenVR files | Oculus first, then swap (which one ran was not checked) | worked |
+| VNAF | Unity 2018.2, old OpenVR | swap | black screen, then worked after the fix below |
+| EchoCoreVR | Unreal, OpenXR | direct | showed correctly, lagged (not measured) |
+| Pulse Slicer | Unreal, OpenXR | direct | reported working with the others, not checked separately |
+| Carrier Guardian | Unreal, OpenXR | direct | worked, but only when started with `-vr`; the window has no way to pass it yet |
+
+**Fixed: black screen for upside-down pictures.** VNAF submits its picture flipped (`vMin > vMax`). That became a negative image height, which Virtual Desktop's runtime rejects (error -25) on every frame. The patch now submits the area upright and swaps the up and down view angles. OpenComposite's `invertUsingShaders` setting was not a fix: it failed on this game's texture format.
+
+**Open: one freeze.** VNAF froze once while OpenComposite restarted the session for controller setup. The next runs got through it. Cause unknown.
+
+**Added:** a game whose plugin needs a function our `openvr_api.dll` lacks is now refused before any file changes, and a route that only worked as the fallback is remembered per game (`--set-route` changes it).
+
+Not in the published v0.1 download yet.
+
 ## Not tested yet (needs the headset on and connected)
 
 - Second runs for Google Earth VR (both ways) and a repeat check of its hang on close; an Open Brush SteamVR comparison.

@@ -4,7 +4,7 @@
 # Anyone who passes on a build made with it must also offer the matching source: OpenComposite at cff07db plus this patch.
 # The launcher in this repository is separate and MIT-licensed (see LICENSE).
 diff --git a/DrvOpenXR/XrBackend.cpp b/DrvOpenXR/XrBackend.cpp
-index 3e246d9..2b47cee 100644
+index 3e246d9..099fb8b 100644
 --- a/DrvOpenXR/XrBackend.cpp
 +++ b/DrvOpenXR/XrBackend.cpp
 @@ -2,6 +2,7 @@
@@ -15,7 +15,38 @@ index 3e246d9..2b47cee 100644
  #include "XrBackend.h"
  #include "XrGenericTracker.h"
  #include "generated/interfaces/vrtypes.h"
-@@ -743,6 +744,8 @@ bool XrBackend::IsInputAvailable()
+@@ -517,15 +518,28 @@ void XrBackend::SubmitFrames(bool showSkybox, bool postPresent)
+ 	// Apps can use layers to provide GUIs and loading screens where a 3D environment is not being rendered.
+ 	// Only create the projection layer if we have a 3D environment to submit.
+ 	XrCompositionLayerProjection mainLayer{ XR_TYPE_COMPOSITION_LAYER_PROJECTION };
++	// Lives until xrEndFrame: the layer points at these copies
++	XrCompositionLayerProjectionView uprightViews[2];
+ 	if (submittedEyeTextures) {
+ 		// We have eye textures so setup a projection layer
+ 		mainLayer.space = xr_space_from_ref_space_type(GetUnsafeBaseSystem()->currentSpace);
+-		mainLayer.views = projectionViews;
++		// An upside-down submission (vMin > vMax) gives a negative height, which runtimes such as VDXR reject, so the screen
++		// stays black. Submit the same area the right way up and swap the up and down angles, which flips the picture.
++		for (uint32_t i = 0; i < 2; ++i) {
++			uprightViews[i] = projectionViews[i];
++			XrRect2Di& rect = uprightViews[i].subImage.imageRect;
++			if (rect.extent.height < 0) {
++				rect.offset.y += rect.extent.height;
++				rect.extent.height = -rect.extent.height;
++				std::swap(uprightViews[i].fov.angleUp, uprightViews[i].fov.angleDown);
++			}
++		}
++		mainLayer.views = uprightViews;
+ 		mainLayer.viewCount = 2;
+ 
+ 		app_layer = (XrCompositionLayerBaseHeader*)&mainLayer;
+ 		for (uint32_t i = 0; i < mainLayer.viewCount; ++i) {
+-			XrCompositionLayerProjectionView& layer = projectionViews[i];
++			XrCompositionLayerProjectionView& layer = uprightViews[i];
+ 			layer.type = XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW;
+ 			if (layer.subImage.swapchain == XR_NULL_HANDLE)
+ 				app_layer = nullptr;
+@@ -743,6 +757,8 @@ bool XrBackend::IsInputAvailable()
  	return sessionState == XR_SESSION_STATE_FOCUSED;
  }
  
@@ -24,7 +55,7 @@ index 3e246d9..2b47cee 100644
  void XrBackend::PumpEvents()
  {
  	// Poll for OpenXR events
-@@ -756,6 +759,9 @@ void XrBackend::PumpEvents()
+@@ -756,6 +772,9 @@ void XrBackend::PumpEvents()
  			break;
  		}
  

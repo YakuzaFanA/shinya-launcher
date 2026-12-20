@@ -1,3 +1,4 @@
+using System.Reflection.PortableExecutable;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography.X509Certificates;
@@ -12,8 +13,8 @@ var ocDll = Path.Combine(AppContext.BaseDirectory, "opencomposite", "openvr_api.
 var ocDll32 = Path.Combine(AppContext.BaseDirectory, "opencomposite", "openvr_api32.dll"); // the same patched source built for 32-bit games
 const string Bak = ".vdxr-bak";
 // Pinned: only these exact OpenComposite builds are ever copied into a game, so a swapped file next to the app is refused.
-const string OcSha256 = "070ed2f0ad409fb182875cee7eb6924954e960e05e83f386cd5410643f18efc7";
-const string OcSha256x86 = "d2a26f3ca9952543f79ec4aa69aee5ee9331d90aa631e01ae20041dd5dd310c0";
+const string OcSha256 = "744409e08a0934e1dbacc309d4e2cb790aee1a6422ac0e7f150b2a2d4e22aab4";
+const string OcSha256x86 = "24c997902f3c3aa79ef9a3e027512947dd5fd6980160e18c91230e58bc90d7bf";
 
 // Only absolute, local .exe paths are accepted, whether they come from the list file or the command line.
 string CheckExe(string exe)
@@ -125,6 +126,58 @@ Journal? ReadJournal(string exe)
     }
 }
 
+// What a DLL or exe imports from openvr_api.dll, by name (read from its import table, nothing is run).
+List<string> OpenVrImports(PEReader pe)
+{
+    var names = new List<string>();
+    var head = pe.PEHeaders.PEHeader!;
+    if (head.ImportTableDirectory.RelativeVirtualAddress == 0) return names;
+    var table = pe.GetSectionData(head.ImportTableDirectory.RelativeVirtualAddress).GetReader();
+    bool wide = head.Magic == PEMagic.PE32Plus;
+    while (table.RemainingBytes >= 20)
+    {
+        uint lookup = table.ReadUInt32(); table.ReadUInt32(); table.ReadUInt32(); int name = table.ReadInt32(); uint bound = table.ReadUInt32();
+        if (name == 0) break;
+        if (!Text(pe, name).Equals("openvr_api.dll", StringComparison.OrdinalIgnoreCase)) continue;
+        var thunks = pe.GetSectionData((int)(lookup != 0 ? lookup : bound)).GetReader();
+        for (ulong t; (t = wide ? thunks.ReadUInt64() : thunks.ReadUInt32()) != 0;)
+            if ((t >> (wide ? 63 : 31)) == 0) names.Add(Text(pe, (int)t + 2)); // the rest are imports by number
+    }
+    return names;
+}
+HashSet<string> Exports(byte[] dll)
+{
+    using var pe = new PEReader(new MemoryStream(dll));
+    var dir = pe.GetSectionData(pe.PEHeaders.PEHeader!.ExportTableDirectory.RelativeVirtualAddress).GetReader();
+    dir.Offset = 24; int count = dir.ReadInt32(); dir.ReadInt32(); int table = dir.ReadInt32();
+    var names = pe.GetSectionData(table).GetReader();
+    var set = new HashSet<string>();
+    for (int i = 0; i < count; i++) set.Add(Text(pe, names.ReadInt32()));
+    return set;
+}
+string Text(PEReader pe, int rva)
+{
+    var r = pe.GetSectionData(rva).GetReader();
+    var text = new System.Text.StringBuilder();
+    for (byte b; r.RemainingBytes > 0 && (b = r.ReadByte()) != 0;) text.Append((char)b);
+    return text.ToString();
+}
+// A plugin that needs a function our DLL lacks cannot load at all (the game then sits there with no window), so say so before swapping.
+// shortcut: only what is listed in import tables; functions a game looks up while running are not seen.
+void RequireExports(string exe, ushort machine, byte[] oc)
+{
+    var have = Exports(oc);
+    foreach (var file in Directory.EnumerateFiles(GameDir(exe), "*", walk))
+    {
+        if (!(file.EndsWith(".dll", StringComparison.OrdinalIgnoreCase) || file.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)) || Machine(file) != machine) continue;
+        List<string> missing;
+        try { using var pe = new PEReader(File.OpenRead(file)); missing = OpenVrImports(pe).Where(n => n.Length > 0 && !have.Contains(n)).ToList(); }
+        catch (Exception e) when (e is BadImageFormatException or ArgumentException or IOException or UnauthorizedAccessException) { continue; } // unreadable or odd file: cannot judge
+        if (missing.Count > 0) throw new InvalidOperationException(Path.GetFileName(file) + " needs " + string.Join(", ", missing) +
+            ", which this OpenComposite build does not provide, so nothing was changed.");
+    }
+}
+
 // Swap each 64-bit or 32-bit openvr_api.dll for OpenComposite's build of the same bitness, keeping the original beside it. Safe to repeat.
 void ApplyOc(string exe) => Locked(() => ApplyOcLocked(exe));
 void ApplyOcLocked(string exe)
@@ -146,6 +199,7 @@ void ApplyOcLocked(string exe)
         todo.Add((dll, cur, ocBytes));
     }
     if (n == 0) throw new InvalidOperationException("No openvr_api.dll found in the game folder.");
+    foreach (var t in todo.GroupBy(t => Machine(t.Dll))) RequireExports(exe, t.Key, t.First().Oc);
     // Write down what every original looks like before anything changes, so a restore can prove it put back the right file.
     var journal = ReadJournal(exe) ?? new Journal(exe, new());
     // An update may remove a DLL. Only validate paths still present in this game.
@@ -393,10 +447,34 @@ List<string> PlanRoutes(string exe, bool forceOc)
 {
     RequireSafeFolder(exe);
     if (forceOc) return new() { "opencomposite" };
+    var plan = DefaultRoutes(exe);
+    // This game's own route goes first, but only while the game can still use it.
+    if (LoadRoutes().TryGetValue(exe, out var chosen) && Usable(exe, chosen)) { plan.Remove(chosen); plan.Insert(0, chosen); }
+    return plan;
+}
+List<string> DefaultRoutes(string exe)
+{
     var plan = new List<string>();
     if (OculusNative(exe)) plan.Add("oculus");
     plan.Add(NeedsOc(exe) ? "opencomposite" : "direct");
     return plan;
+}
+// A swap is possible for any game with the DLL; a plain start never is for an OpenVR-only game, since that would start SteamVR.
+bool Usable(string exe, string route) => route == "opencomposite" ? GameDlls(exe).Any() : DefaultRoutes(exe).Contains(route) || route == "direct" && !NeedsOc(exe);
+Dictionary<string, string> LoadRoutes() =>
+    new(LoadJson<Dictionary<string, string>>(Path.Combine(Path.GetDirectoryName(store)!, "routes.json")), StringComparer.OrdinalIgnoreCase);
+void SetRoute(string exe, string route)
+{
+    var routes = LoadRoutes();
+    if (route == "auto") routes.Remove(exe);
+    else
+    {
+        RequireSafeFolder(exe);
+        if (!Usable(exe, route)) throw new InvalidOperationException("This game cannot be started that way: " + route);
+        routes[exe] = route;
+    }
+    Directory.CreateDirectory(Path.GetDirectoryName(store)!);
+    WriteAtomic(Path.Combine(Path.GetDirectoryName(store)!, "routes.json"), JsonSerializer.Serialize(routes));
 }
 string RouteName(string route) => route switch { "oculus" => "Virtual Desktop's Oculus runtime", "opencomposite" => "OpenComposite", _ => "a plain start with VDXR" };
 
@@ -483,6 +561,7 @@ void Launch(string exe, string args = "", bool forceOc = false, bool wait = fals
         if (wait) single?.Join(); // command line: stay until the game is closed and restored
         return;
     }
+    string? lastError = null;
     for (int i = 0; i < plan.Count; i++)
     {
         if (i > 0)
@@ -500,10 +579,17 @@ void Launch(string exe, string args = "", bool forceOc = false, bool wait = fals
                 "opencomposite" => StartXr(exe, args, true, wait),
                 _ => StartXr(exe, args, false, wait),
             };
-            if (WatchStart(dir, started) != "failed") { if (wait) watcher?.Join(); return; }
+            var result = WatchStart(dir, started);
+            if (result != "failed")
+            {
+                // The first choice failed here and this one held: start with it next time. Failing to note that must not undo a running game.
+                if (result == "ok" && i > 0) try { SetRoute(exe, plan[i]); } catch (Exception e) { note?.Invoke("Could not save the choice: " + e.Message); }
+                if (wait) watcher?.Join();
+                return;
+            }
             why = "closed right away";
         }
-        catch (Exception e) when (e is not FileNotFoundException) { why = "could not start (" + e.Message + ")"; }
+        catch (Exception e) when (e is not FileNotFoundException) { why = "could not start (" + e.Message + ")"; lastError = e.Message; }
         // This route did not work: stop its injection, put the game folder back, then go on.
         cts.Cancel();
         if (plan[i] == "oculus") watcher?.Join();
@@ -516,11 +602,13 @@ void Launch(string exe, string args = "", bool forceOc = false, bool wait = fals
         var next = i + 1 < plan.Count ? plan[i + 1] : null;
         note?.Invoke(next != null ? $"The game {why} with {RouteName(plan[i])}. Trying {RouteName(next)}." : $"The game {why} with {RouteName(plan[i])}.");
     }
+    // A route that never started has a reason the person needs (the window title alone loses it).
+    if (lastError != null) throw new InvalidOperationException("The game did not start. Last error: " + lastError);
     throw new InvalidOperationException("The game closed right away with every way the launcher has: " + string.Join(", ", plan.Select(RouteName)) + ".");
 }
 
-// CLI: --launch [--oc] [--wait] [--auto] <exe> [args...] (--oc forces the swap, --wait stays until the game closes and restores, --auto tries the next route when a game closes right away)  |   --plan <exe>  |   --restore <exe>   |   --scan <folder>   |   --needs-oc <exe>   |   --oculus-native <exe>
-if (args.Length >= 2 && args[0] is "--scan" or "--needs-oc" or "--oculus-native" or "--plan" or "--restore" or "--launch")
+// CLI: --launch [--oc] [--wait] [--auto] <exe> [args...] (--oc forces the swap, --wait stays until the game closes and restores, --auto tries the next route when a game closes right away)  |   --plan <exe>  |   --restore <exe>   |   --scan <folder>   |   --needs-oc <exe>   |   --oculus-native <exe>   |   --set-route <exe> oculus|opencomposite|direct|auto
+if (args.Length >= 2 && args[0] is "--scan" or "--needs-oc" or "--oculus-native" or "--plan" or "--restore" or "--launch" or "--set-route")
 {
     try
     {
@@ -529,6 +617,7 @@ if (args.Length >= 2 && args[0] is "--scan" or "--needs-oc" or "--oculus-native"
         else if (args[0] == "--oculus-native") Console.WriteLine(OculusNative(CheckExe(args[1])));
         else if (args[0] == "--plan") Console.WriteLine(string.Join(",", PlanRoutes(CheckExe(args[1]), false)));
         else if (args[0] == "--restore") RestoreOc(args[1]);
+        else if (args[0] == "--set-route") SetRoute(CheckExe(args[1]), args.Length > 2 && args[2] is "oculus" or "opencomposite" or "direct" or "auto" ? args[2] : throw new ArgumentException("Use: --set-route <exe> oculus|opencomposite|direct|auto"));
         else
         {
             int i = 1; bool oc = false, wait = false, auto = false;

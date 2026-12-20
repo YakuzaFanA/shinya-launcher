@@ -1054,6 +1054,54 @@ try {
     } catch { $failures.Add($_.Exception.Message) }
     finally { if ($rec) { Remove-Item -LiteralPath $rec, "$rec.bad" -Force -ErrorAction SilentlyContinue } }   # never leave a damaged record behind
     Write-CaseResult -Name 'damaged-recovery-record' -Failures $failures.ToArray()
+    # 29. A game whose plugin needs something our openvr_api.dll does not export is refused before any file changes
+    $failures = New-Object 'System.Collections.Generic.List[string]'
+    try {
+        $dir = Join-Path $tempRoot 'case29-missing-export'
+        $null = New-Item -ItemType Directory -Path $dir -Force
+        $gameExe = Join-Path $dir 'G.exe'; $dllPath = Join-Path $dir 'openvr_api.dll'
+        Copy-Item -LiteralPath $srcExe -Destination $gameExe
+        Copy-Item -LiteralPath $srcVersionDll -Destination $dllPath
+        # A "plugin": a system DLL with one of its imported DLL names rewritten to openvr_api.dll.
+        $bytes = [System.IO.File]::ReadAllBytes($srcVersionDll)
+        $at = [System.Text.Encoding]::GetEncoding(28591).GetString($bytes).IndexOf('api-ms-win-core-')
+        if ($at -lt 0) { throw 'fixture: no import name to rewrite' }
+        $name = [System.Text.Encoding]::ASCII.GetBytes("openvr_api.dll`0")
+        [Array]::Copy($name, 0, $bytes, $at, $name.Length)
+        [System.IO.File]::WriteAllBytes((Join-Path $dir 'Plugin.dll'), $bytes)
+        $r = Invoke-Launcher -ExePath $exeFullPath -CliArgs @('--launch', '--oc', ('"{0}"' -f $gameExe))
+        if ($r.ExitCode -ne 1 -or $r.StdErr -notmatch 'Plugin\.dll needs') { $failures.Add("not refused: $($r.ExitCode) $($r.StdErr)") }
+        if ((Get-FileSha256 $dllPath) -ne $origDllHash -or (Test-Path ($dllPath + '.vdxr-bak'))) { $failures.Add('files changed') }
+        $r = Invoke-Launcher -ExePath $exeFullPath -CliArgs @('--launch', '--auto', ('"{0}"' -f $gameExe))
+        if ($r.ExitCode -ne 1 -or $r.StdErr -notmatch 'Last error: Plugin\.dll needs') { $failures.Add("auto launch lost the reason: $($r.StdErr)") }
+    } catch { $failures.Add($_.Exception.Message) }
+    Write-CaseResult -Name 'plugin-needing-a-missing-export-is-refused-untouched' -Failures $failures.ToArray()
+
+    # 30. A per-game route choice goes first, only if the game can use it, and can be cleared
+    $failures = New-Object 'System.Collections.Generic.List[string]'
+    $q = $null
+    try {
+        $dir = Join-Path $tempRoot 'case30-route-choice'
+        $null = New-Item -ItemType Directory -Path $dir -Force
+        $gameExe = Join-Path $dir 'G.exe'; $q = '"{0}"' -f $gameExe
+        Copy-Item -LiteralPath $srcExe -Destination $gameExe
+        Copy-Item -LiteralPath $srcVersionDll -Destination (Join-Path $dir 'openvr_api.dll')
+        Copy-Item -LiteralPath $srcVersionDll -Destination (Join-Path $dir 'openxr_loader.dll')
+        $plan = { (Invoke-Launcher -ExePath $exeFullPath -CliArgs @('--plan', $q)).StdOut.Trim() }
+        if ((& $plan) -ne 'direct') { $failures.Add("default plan: $(& $plan)") }
+        $r = Invoke-Launcher -ExePath $exeFullPath -CliArgs @('--set-route', $q, 'opencomposite')
+        if ($r.ExitCode -ne 0 -or (& $plan) -ne 'opencomposite,direct') { $failures.Add("choice ignored: $($r.ExitCode) $(& $plan) $($r.StdErr)") }
+        $r = Invoke-Launcher -ExePath $exeFullPath -CliArgs @('--set-route', $q, 'oculus')
+        if ($r.ExitCode -ne 1) { $failures.Add('accepted a route this game cannot use') }
+        $r = Invoke-Launcher -ExePath $exeFullPath -CliArgs @('--set-route', $q, 'auto')
+        if ($r.ExitCode -ne 0 -or (& $plan) -ne 'direct') { $failures.Add("not cleared: $(& $plan)") }
+        # an OpenVR-only game is never offered a plain start, which would open SteamVR
+        Remove-Item -LiteralPath (Join-Path $dir 'openxr_loader.dll')
+        $r = Invoke-Launcher -ExePath $exeFullPath -CliArgs @('--set-route', $q, 'direct')
+        if ($r.ExitCode -ne 1) { $failures.Add('allowed a plain start for an OpenVR-only game') }
+    } catch { $failures.Add($_.Exception.Message) }
+    finally { if ($q) { $null = Invoke-Launcher -ExePath $exeFullPath -CliArgs @('--set-route', $q, 'auto') } }
+    Write-CaseResult -Name 'per-game-route-choice' -Failures $failures.ToArray()
 } finally {
     foreach ($junction in $createdJunctions) {
         if (Test-Path -LiteralPath $junction) {

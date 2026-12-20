@@ -34,7 +34,7 @@ Windows 11, Virtual Desktop Streamer installed, a Quest headset connected throug
 
 ## Download
 
-Get `ShinyaLauncher-v0.1-win64.zip` from [Releases](https://github.com/YakuzaFanA/shinya-launcher/releases), unzip the whole folder and run `VdxrLauncher.exe`. It isn't code signed, so Windows may warn you.
+Get `ShinyaLauncher-v0.1.1-win64.zip` from [Releases](https://github.com/YakuzaFanA/shinya-launcher/releases), unzip the whole folder and run `VdxrLauncher.exe`. It isn't code signed, so Windows may warn you.
 
 Rather build it yourself? See [BUILD.md](BUILD.md).
 

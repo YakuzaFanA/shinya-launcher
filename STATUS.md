@@ -106,7 +106,7 @@ Picked without regard to the launcher, all from itch.io, headset check by eye. N
 
 **Added:** a game whose plugin needs a function our `openvr_api.dll` lacks is now refused before any file changes, and a route that only worked as the fallback is remembered per game (`--set-route` changes it).
 
-Not in the published v0.1 download yet.
+These changes are in the v0.1.1 download.
 
 ## Not tested yet (needs the headset on and connected)
 
